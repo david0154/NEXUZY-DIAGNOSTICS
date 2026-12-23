@@ -51,7 +51,8 @@ mandatory; recovery codes are shown once.
 | `BASE_URL` | Public URL, e.g. `https://nx.onvoroa.com` |
 | `DATABASE_URL` | PostgreSQL connection string (managed database) |
 | `DB_DRIVER` | `pg` for PostgreSQL, `memory` for local tests |
-| `APP_KEY` | 32+ random characters. Encrypts stored secrets |
+| `APP_KEY` | 32+ random characters. Encrypts stored secrets. If empty in production, one is generated into `data/app-key` |
+| `AUTO_ENROLL` | Default `1`: every PMS and Booking installation enrolls without a token. Set `0` to require tokens |
 | `DIAGNOSTICS_SETUP_TOKEN` | One-time token for `/setup`. Remove it after setup |
 | `COOKIE_SECURE` | `1` on HTTPS |
 | `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL` | Optional OpenAI-compatible provider |
@@ -65,12 +66,17 @@ Agents use built-in defaults (`https://nx.onvoroa.com`, product
 
 ## Enrollment
 
-1. A super administrator creates a hotel in the dashboard.
-2. The administrator creates a single-use enrollment token for that hotel and
-   product (`pms` or `booking`). The token is shown once and stored as a hash.
-3. The installation gets the token through
-   `NEXUZY_DIAGNOSTICS_ENROLLMENT_TOKEN`. It enrolls once and stores its own
-   installation credential (owner-only file under its data folder).
+1. Automatic (default): every PMS and Booking installation enrolls on its own
+   with a request to `/api/v1/installations/enroll`. No token is needed. The
+   server creates an `AUTO-XXXXXX` hotel record for it and returns a credential
+   for that installation. Set `NEXUZY_DIAGNOSTICS_HOTEL_CODE` to attach the
+   installation to an existing hotel code instead.
+2. Optional token mode: a super administrator creates a hotel and a single-use
+   enrollment token for product `pms` or `booking`. The installation gets the
+   token through `NEXUZY_DIAGNOSTICS_ENROLLMENT_TOKEN`. Set `AUTO_ENROLL=0` on
+   the server to require this mode.
+3. The installation stores its own credential (owner-only file under its data
+   folder).
 4. All later requests are signed with HMAC-SHA256, a timestamp and a nonce.
    Replays are rejected. Credentials can be rotated and revoked per
    installation.

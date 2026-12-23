@@ -16,7 +16,7 @@ that connect Nexuzy PMS and Nexuzy Booking.
 - Health check path: `/api/v1/health` (returns `{"ok":true,"database":"ok"}`)
 - Migrations: `npm run migrate` (safe to run again; the server also runs
   schema setup on start)
-- Node version: 20 or newer
+- Node version: 18.17 or newer (20 is recommended)
 
 The repository contains a `Dockerfile` if the host runs containers.
 
@@ -28,20 +28,22 @@ Set these in the web service settings:
 - `PORT` (use the port the host provides)
 - `BASE_URL=https://nx.onvoroa.com`
 - `DATABASE_URL` (from the managed PostgreSQL service; copy as given)
-- `APP_KEY` (32+ random characters; keep a backup in a password manager)
+- `APP_KEY` (recommended: 32+ random characters; keep a backup in a password
+  manager). If it is empty, the server generates one and saves it to
+  `data/app-key`
 - `DIAGNOSTICS_SETUP_TOKEN` (one-time random token, 32+ characters)
 - `COOKIE_SECURE=1`
+- `AUTO_ENROLL` (optional; default `1` = every PMS and Booking installation
+  enrolls without a token. Set `0` to require enrollment tokens)
 - Optional: `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL`
 - Optional: `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`, `SMTP_SECURE`
 
-If the deploy log shows `APP_KEY is required in production`, the service
-environment variables are missing. Add all variables from section 2 in the
-host panel, then deploy again. The server checks `APP_KEY`, `DATABASE_URL`
-and `BASE_URL` at start and reports every missing name in one error message.
+If the deploy log shows `Missing required environment variables: DATABASE_URL`,
+the service has no managed PostgreSQL connection string yet. Add the
+variables from section 2 in the host panel, then deploy again.
 
-Room to run: `package.json` and `.nvmrc` request Node 20, because `nodemailer`
-10 needs Node 20. If the build log shows `node: v18...`, set the Node version
-of the service to 20 in the host panel and deploy again.
+The app runs on Node 18.17 or newer. `nodemailer` is pinned to version 6 so it
+works on Node 18, which some hosts use even when they show Node 20.
 
 Voroa installs dependencies from `package.json` before it runs the build
 command. To avoid a double install, leave the build command empty or use
@@ -73,12 +75,16 @@ There are no default accounts and no embedded credentials.
 
 ## 5. Connect installations
 
-1. In the dashboard, create the hotel record (`Hotel code`, e.g. `NEX-10001`).
-2. Create an enrollment token for the hotel and product.
-3. Give the token to the installation through its environment (for example the
-   `NEXUZY_DIAGNOSTICS_ENROLLMENT_TOKEN` row in the PMS server `.env`, or the
-   Booking `config/config.php` environment). The token works once. The
-   installation stores its own credential and does not need the token again.
+PMS and Booking installations enroll automatically. No token is needed: the
+server creates an `AUTO-XXXXXX` hotel record for each new installation and
+returns its own credential, which the app stores locally.
+
+Optional: to attach an installation to a hotel record that you created (for
+example `NEX-10001`), set `NEXUZY_DIAGNOSTICS_HOTEL_CODE=NEX-10001` in the app
+environment. You can also create a one-time enrollment token in the dashboard;
+the installation then uses it through `NEXUZY_DIAGNOSTICS_ENROLLMENT_TOKEN`.
+
+Set `AUTO_ENROLL=0` on the server to turn automatic enrollment off.
 
 ## 6. Backups and restore
 

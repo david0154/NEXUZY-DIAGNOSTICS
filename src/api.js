@@ -125,39 +125,82 @@ router.post('/installations/enroll', (req, res, next) => {
     san.rejectUnknownKeys(body, allowed, 'enrollment request');
     const token = String(body.enrollmentToken || '').trim();
     const product = String(body.product || '').toLowerCase();
-    if (!token) throw new san.ValidationError('enrollmentToken is required.');
     if (!san.PRODUCTS.includes(product)) throw new san.ValidationError('product must be pms or booking.');
-    const tokenHash = sec.sha256Hex(token);
-    const record = await db.one('SELECT * FROM enrollment_tokens WHERE token_hash = ?', [tokenHash]);
     const nowIso = sec.now();
-    if (!record) return jsonError(res, 401, 'Enrollment token is not valid.', 'ENROLL_INVALID');
-    if (record.used_at) return jsonError(res, 409, 'Enrollment token was already used.', 'ENROLL_USED');
-    if (record.expires_at < nowIso) return jsonError(res, 401, 'Enrollment token has expired.', 'ENROLL_EXPIRED');
-    if (record.product && record.product !== product) return jsonError(res, 403, 'Enrollment token is for another product.', 'ENROLL_PRODUCT');
-
+    // Automatic enrollment: every PMS and Booking installation enrolls without
+    // a token and receives its own credential. Set AUTO_ENROLL=0 to require
+    // one-time enrollment tokens again.
+    const autoEnroll = token === '';
+    let record = null;
     let hotel = null;
-    if (record.hotel_id) {
-      hotel = await db.one('SELECT * FROM hotels WHERE id = ?', [record.hotel_id]);
-      if (!hotel) return jsonError(res, 403, 'Enrollment token has no valid hotel association.', 'ENROLL_HOTEL');
-      if (body.hotelCode && String(body.hotelCode) !== hotel.hotel_code) {
-        return jsonError(res, 403, 'Hotel code does not match the enrollment token.', 'ENROLL_HOTEL');
-      }
-    } else {
-      // Fresh hotel: the token authorises a new master hotel record.
+
+    if (autoEnroll) {
+      if (process.env.AUTO_ENROLL === '0') throw new san.ValidationError('enrollmentToken is required.');
       const hotelCode = String(body.hotelCode || '').trim().toUpperCase();
-      const hotelName = san.str(body.hotelName, 200, 'hotelName', true);
-      if (!/^[A-Z0-9][A-Z0-9-]{2,31}$/.test(hotelCode)) throw new san.ValidationError('hotelCode is required and must look like NEX-10001.');
-      hotel = await db.one('SELECT * FROM hotels WHERE hotel_code = ?', [hotelCode]);
-      if (hotel && hotel.status !== 'active') return jsonError(res, 403, 'Hotel account is suspended.', 'HOTEL_SUSPENDED');
+      if (hotelCode) {
+        if (!/^[A-Z0-9][A-Z0-9-]{2,31}$/.test(hotelCode)) throw new san.ValidationError('hotelCode must look like NEX-10001.');
+        hotel = await db.one('SELECT * FROM hotels WHERE hotel_code = ?', [hotelCode]);
+        if (hotel && hotel.status !== 'active') return jsonError(res, 403, 'Hotel account is suspended.', 'HOTEL_SUSPENDED');
+      }
       if (!hotel) {
-        hotel = {
-          id: sec.uuid(), hotel_code: hotelCode, name: hotelName,
+        let code = hotelCode;
+        if (!code) {
+          code = `AUTO-${sec.randomToken(3).toUpperCase()}`;
+          while (await db.one('SELECT id FROM hotels WHERE hotel_code = ?', [code])) {
+            code = `AUTO-${sec.randomToken(3).toUpperCase()}`;
+          }
+        }
+        const hotelName = san.str(body.hotelName, 200, 'hotelName') || `${product.toUpperCase()} installation`;
+        const fresh = {
+          id: sec.uuid(), hotel_code: code, name: hotelName,
           owner_name: '-', owner_email: 'unknown@invalid', status: 'active'
         };
-        await db.query(
-          'INSERT INTO hotels (id, hotel_code, name, owner_name, owner_email, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-          [hotel.id, hotel.hotel_code, hotel.name, hotel.owner_name, hotel.owner_email, 'active', nowIso, nowIso]
-        );
+        let created = true;
+        try {
+          await db.query(
+            'INSERT INTO hotels (id, hotel_code, name, owner_name, owner_email, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            [fresh.id, fresh.hotel_code, fresh.name, fresh.owner_name, fresh.owner_email, 'active', nowIso, nowIso]
+          );
+        } catch (err) { created = false; }
+        if (created) hotel = fresh;
+        else {
+          // Another request created the same hotel code at the same time.
+          hotel = await db.one('SELECT * FROM hotels WHERE hotel_code = ?', [code]);
+          if (!hotel) throw new Error('Could not create hotel record.');
+          if (hotel.status !== 'active') return jsonError(res, 403, 'Hotel account is suspended.', 'HOTEL_SUSPENDED');
+        }
+      }
+    } else {
+      const tokenHash = sec.sha256Hex(token);
+      record = await db.one('SELECT * FROM enrollment_tokens WHERE token_hash = ?', [tokenHash]);
+      if (!record) return jsonError(res, 401, 'Enrollment token is not valid.', 'ENROLL_INVALID');
+      if (record.used_at) return jsonError(res, 409, 'Enrollment token was already used.', 'ENROLL_USED');
+      if (record.expires_at < nowIso) return jsonError(res, 401, 'Enrollment token has expired.', 'ENROLL_EXPIRED');
+      if (record.product && record.product !== product) return jsonError(res, 403, 'Enrollment token is for another product.', 'ENROLL_PRODUCT');
+
+      if (record.hotel_id) {
+        hotel = await db.one('SELECT * FROM hotels WHERE id = ?', [record.hotel_id]);
+        if (!hotel) return jsonError(res, 403, 'Enrollment token has no valid hotel association.', 'ENROLL_HOTEL');
+        if (body.hotelCode && String(body.hotelCode) !== hotel.hotel_code) {
+          return jsonError(res, 403, 'Hotel code does not match the enrollment token.', 'ENROLL_HOTEL');
+        }
+      } else {
+        // Fresh hotel: the token authorises a new master hotel record.
+        const hotelCode = String(body.hotelCode || '').trim().toUpperCase();
+        const hotelName = san.str(body.hotelName, 200, 'hotelName', true);
+        if (!/^[A-Z0-9][A-Z0-9-]{2,31}$/.test(hotelCode)) throw new san.ValidationError('hotelCode is required and must look like NEX-10001.');
+        hotel = await db.one('SELECT * FROM hotels WHERE hotel_code = ?', [hotelCode]);
+        if (hotel && hotel.status !== 'active') return jsonError(res, 403, 'Hotel account is suspended.', 'HOTEL_SUSPENDED');
+        if (!hotel) {
+          hotel = {
+            id: sec.uuid(), hotel_code: hotelCode, name: hotelName,
+            owner_name: '-', owner_email: 'unknown@invalid', status: 'active'
+          };
+          await db.query(
+            'INSERT INTO hotels (id, hotel_code, name, owner_name, owner_email, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            [hotel.id, hotel.hotel_code, hotel.name, hotel.owner_name, hotel.owner_email, 'active', nowIso, nowIso]
+          );
+        }
       }
     }
     if (hotel.status !== 'active') return jsonError(res, 403, 'Hotel account is suspended.', 'HOTEL_SUSPENDED');
@@ -184,11 +227,13 @@ router.post('/installations/enroll', (req, res, next) => {
       credential_status: 'active'
     };
     // Mark token used first with a conditional update so two requests cannot both use it.
-    const claim = await db.query(
-      'UPDATE enrollment_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL RETURNING id',
-      [nowIso, record.id]
-    );
-    if (!claim.length) return jsonError(res, 409, 'Enrollment token was already used.', 'ENROLL_USED');
+    if (record) {
+      const claim = await db.query(
+        'UPDATE enrollment_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL RETURNING id',
+        [nowIso, record.id]
+      );
+      if (!claim.length) return jsonError(res, 409, 'Enrollment token was already used.', 'ENROLL_USED');
+    }
 
     await db.query(
       `INSERT INTO installations (id, hotel_id, product, name, environment, app_version, runtime_version, os, arch, domain, status, credential_status, last_heartbeat_at, created_at, updated_at)
@@ -202,7 +247,7 @@ router.post('/installations/enroll', (req, res, next) => {
       [sec.uuid(), installation.id, keyId, sec.encrypt(secret), 'active', nowIso]
     );
     await audit(null, 'installation.enrolled', 'installation', installation.id, {
-      product, hotelId: hotel.id, keyId, ip: req.ip
+      product, hotelId: hotel.id, keyId, autoEnrolled: autoEnroll, ip: req.ip
     });
     notifications.emit({
       type: 'installation_registered', severity: 'info',

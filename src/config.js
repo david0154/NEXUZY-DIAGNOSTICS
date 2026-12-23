@@ -23,12 +23,40 @@ loadDotEnv();
 
 const env = process.env;
 const isTest = env.NODE_ENV === 'test';
+const dataDir = env.DATA_DIR || path.join(__dirname, '..', 'data');
 let appKey = env.APP_KEY || '';
+let appKeySource = 'env';
 if (!appKey) {
   if (env.NODE_ENV === 'production') {
-    throw new Error('APP_KEY is required in production. Add it to the service environment variables. Generate one with: node -e "console.log(require(\'crypto\').randomBytes(48).toString(\'hex\'))"');
+    // Keep the service running when APP_KEY is not set. The generated key is
+    // saved to the data folder and read again on every restart. Set APP_KEY in
+    // the service environment to use your own key instead.
+    const keyFile = path.join(dataDir, 'app-key');
+    try {
+      if (fs.existsSync(keyFile)) {
+        appKey = fs.readFileSync(keyFile, 'utf8').trim();
+        appKeySource = 'file';
+      }
+    } catch (err) { appKey = ''; }
+    if (appKey.length < 32) {
+      const generated = crypto.randomBytes(48).toString('hex');
+      try {
+        fs.mkdirSync(dataDir, { recursive: true });
+        fs.writeFileSync(keyFile, generated, { mode: 0o600 });
+        try { fs.chmodSync(keyFile, 0o600); } catch (err) { /* Windows */ }
+        appKey = generated;
+        appKeySource = 'file';
+        console.warn(`[config] APP_KEY is not set. Generated a key and saved it to ${keyFile}. Back up this file, or set APP_KEY in the service environment.`);
+      } catch (err) {
+        appKey = generated;
+        appKeySource = 'ephemeral';
+        console.warn('[config] APP_KEY is not set and the data folder is not writable. Using a temporary key; encrypted data is lost on restart. Set APP_KEY in the service environment.');
+      }
+    }
+  } else {
+    appKey = crypto.randomBytes(48).toString('hex');
+    appKeySource = 'dev';
   }
-  appKey = crypto.randomBytes(48).toString('hex');
 }
 if (appKey.length < 32) {
   throw new Error('APP_KEY must be at least 32 characters.');
@@ -39,7 +67,6 @@ const dbDriver = env.DB_DRIVER || (isTest ? 'memory' : 'pg');
 if (env.NODE_ENV === 'production') {
   const missing = [];
   if (!env.DATABASE_URL && dbDriver !== 'memory') missing.push('DATABASE_URL');
-  if (!env.BASE_URL) missing.push('BASE_URL');
   if (missing.length) {
     throw new Error('Missing required environment variables: ' + missing.join(', ') + '. Add them to the service environment variables and deploy again.');
   }
@@ -54,6 +81,8 @@ const config = {
   dbDriver,
   databaseUrl: env.DATABASE_URL || '',
   appKey,
+  appKeySource,
+  dataDir,
   setupToken: env.DIAGNOSTICS_SETUP_TOKEN || '',
   cookieSecure: env.COOKIE_SECURE !== undefined ? env.COOKIE_SECURE === '1' : env.NODE_ENV === 'production',
   sessionHours: Number(env.SESSION_HOURS || 8),

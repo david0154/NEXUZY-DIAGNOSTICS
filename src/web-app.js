@@ -74,9 +74,14 @@ router.get('/dashboard', au.requireAuth('dashboard.view'), wrap(async (req, res)
             COUNT(DISTINCT hotel_id) AS hotels, COUNT(DISTINCT installation_id) AS installations, MAX(last_seen_at) AS last_seen
      FROM crash_reports GROUP BY fingerprint ORDER BY occurrences DESC LIMIT 6`
   );
+  // One placeholder only: PostgreSQL requires the GROUP BY expression to match
+  // the selected expression exactly. Two placeholders become $1 and $2, which
+  // look different to PostgreSQL and cause an error.
   const versions = await db.query(
-    'SELECT product, COALESCE(app_version, ?) AS version, COUNT(*) AS installations FROM installations GROUP BY product, COALESCE(app_version, ?) ORDER BY product, version',
-    ['unknown', 'unknown']
+    `SELECT product, version, COUNT(*) AS installations FROM (
+       SELECT product, COALESCE(app_version, ?) AS version FROM installations
+     ) v GROUP BY product, version ORDER BY product, version`,
+    ['unknown']
   );
   const latest = await db.query('SELECT * FROM diagnostic_events ORDER BY created_at DESC LIMIT 8');
   const cards = [

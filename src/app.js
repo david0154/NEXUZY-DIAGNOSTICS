@@ -44,7 +44,7 @@ function createApp() {
   // Final error handler. Never leak stack traces in production.
   app.use((err, req, res, next) => {
     if (res.headersSent) return next(err);
-    console.error('request error', err && err.message);
+    console.error('request error', req.method, req.path, err && (err.stack || err.message));
     if (req.path.startsWith('/api/')) {
       return res.status(500).json({ ok: false, error: 'Server error.', code: 'SERVER' });
     }
