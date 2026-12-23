@@ -316,6 +316,48 @@ async function main() {
   assert.notStrictEqual(pms2.installationId, pms.installationId);
   pass('each installation gets its own UUID and credential; tokens are single-use and hotel-bound');
 
+  // Auto-enrollment stores real hotel contact details and fills placeholders.
+  const autoBlankRes = await fetch(serverBase + '/api/v1/installations/enroll', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hotelCode: 'AUTOCT-1', hotelName: 'PMS installation', product: 'booking', name: 'blank booking' })
+  });
+  assert.strictEqual(autoBlankRes.status, 201, await autoBlankRes.clone().text());
+  let autoHotel = await db.one('SELECT * FROM hotels WHERE hotel_code = ?', ['AUTOCT-1']);
+  assert.strictEqual(autoHotel.owner_email, 'unknown@invalid');
+  const autoFilledRes = await fetch(serverBase + '/api/v1/installations/enroll', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      hotelCode: 'AUTOCT-1', hotelName: 'Nexuzy Hotel', hotelEmail: 'Owner@NexuzyHotel.example',
+      hotelPhone: '+91 98765 43210', hotelCity: 'Pune', hotelCountry: 'India',
+      product: 'pms', name: 'filled pms', appVersion: '1.4.0'
+    })
+  });
+  assert.strictEqual(autoFilledRes.status, 201, await autoFilledRes.clone().text());
+  autoHotel = await db.one('SELECT * FROM hotels WHERE hotel_code = ?', ['AUTOCT-1']);
+  assert.strictEqual(autoHotel.name, 'Nexuzy Hotel');
+  assert.strictEqual(autoHotel.owner_email, 'owner@nexuzyhotel.example');
+  assert.strictEqual(autoHotel.phone, '+91 98765 43210');
+  assert.strictEqual(autoHotel.city, 'Pune');
+  assert.strictEqual(autoHotel.country, 'India');
+  const autoHotelPage = await admin.get('/hotels');
+  assert.ok(autoHotelPage.text.includes('owner@nexuzyhotel.example') && autoHotelPage.text.includes('Pune'));
+  pass('auto-enrollment saves hotel contact details and fills placeholder fields');
+
+  // An administrator can complete or correct the hotel contact in the dashboard.
+  const editRes = await admin.get(`/hotels/${autoHotel.id}/edit`);
+  assert.strictEqual(editRes.status, 200);
+  assert.ok(editRes.text.includes('owner@nexuzyhotel.example'));
+  const saveRes = await admin.post(`/hotels/${autoHotel.id}/update`, {
+    _csrf: csrfFrom(editRes.text), name: 'Nexuzy Grand', ownerName: 'Asha',
+    ownerEmail: 'manager@nexuzyhotel.example', phone: '+91 90000 00000', city: 'Mumbai', country: 'India'
+  });
+  assert.strictEqual(saveRes.status, 302);
+  autoHotel = await db.one('SELECT * FROM hotels WHERE id = ?', [autoHotel.id]);
+  assert.strictEqual(autoHotel.name, 'Nexuzy Grand');
+  assert.strictEqual(autoHotel.owner_name, 'Asha');
+  assert.strictEqual(autoHotel.owner_email, 'manager@nexuzyhotel.example');
+  pass('admin can edit hotel contact details in the dashboard');
+
   // Installation A cannot sign as installation B.
   const crossText = JSON.stringify({ appVersion: '1.4.0' });
   const crossHeaders = signedHeaders(pms.installationId, pms.keyId, pms.secret, 'POST', '/api/v1/installations/heartbeat', crossText);

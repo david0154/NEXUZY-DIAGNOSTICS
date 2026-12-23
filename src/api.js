@@ -115,13 +115,55 @@ router.use((err, req, res, next) => {
 });
 
 // ---- Enrollment ----
+// Hotel contact details are business contact data of the hotel itself. They are
+// never mixed with diagnostics events, guest data or secrets. Text is cleaned
+// here without redaction, and an invalid email is ignored without failing the
+// enrollment.
+const HOTEL_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function cleanHotelText(value, max) {
+  if (typeof value !== 'string' && typeof value !== 'number') return '';
+  return String(value).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+function cleanHotelContact(body) {
+  const email = cleanHotelText(body.hotelEmail, 190).toLowerCase();
+  return {
+    name: cleanHotelText(body.hotelName, 200),
+    ownerName: cleanHotelText(body.ownerName, 160),
+    email: HOTEL_EMAIL_RE.test(email) ? email : '',
+    phone: cleanHotelText(body.hotelPhone, 40),
+    city: cleanHotelText(body.hotelCity, 80),
+    country: cleanHotelText(body.hotelCountry, 80)
+  };
+}
+// Fill only blank or placeholder fields, so a value entered by an administrator
+// in the dashboard is never overwritten by an installation request.
+async function fillHotelContact(hotel, contact, nowIso) {
+  if (!hotel) return hotel;
+  const next = { ...hotel };
+  let changed = false;
+  if ((!next.name || /^(pms|booking) installation$/i.test(next.name)) && contact.name) { next.name = contact.name; changed = true; }
+  if ((!next.owner_name || next.owner_name === '-') && contact.ownerName) { next.owner_name = contact.ownerName; changed = true; }
+  if ((!next.owner_email || next.owner_email === 'unknown@invalid') && contact.email) { next.owner_email = contact.email; changed = true; }
+  if (!next.phone && contact.phone) { next.phone = contact.phone; changed = true; }
+  if (!next.city && contact.city) { next.city = contact.city; changed = true; }
+  if (!next.country && contact.country) { next.country = contact.country; changed = true; }
+  if (changed) {
+    await db.query(
+      'UPDATE hotels SET name = ?, owner_name = ?, owner_email = ?, phone = ?, city = ?, country = ?, updated_at = ? WHERE id = ?',
+      [next.name, next.owner_name, next.owner_email, next.phone || null, next.city || null, next.country || null, nowIso, hotel.id]
+    );
+    return next;
+  }
+  return hotel;
+}
+
 router.post('/installations/enroll', (req, res, next) => {
   if (!rateLimit(`enroll:${req.ip}`, 30, 60000)) return jsonError(res, 429, 'Too many enrollment attempts.', 'RATE_LIMITED');
   return next();
 }, async (req, res) => {
   try {
     const body = req.body || {};
-    const allowed = ['enrollmentToken', 'hotelCode', 'hotelName', 'product', 'name', 'environment', 'appVersion', 'runtimeVersion', 'os', 'arch', 'domain', 'installationUuid'];
+    const allowed = ['enrollmentToken', 'hotelCode', 'hotelName', 'hotelEmail', 'hotelPhone', 'hotelCity', 'hotelCountry', 'ownerName', 'product', 'name', 'environment', 'appVersion', 'runtimeVersion', 'os', 'arch', 'domain', 'installationUuid'];
     san.rejectUnknownKeys(body, allowed, 'enrollment request');
     const token = String(body.enrollmentToken || '').trim();
     const product = String(body.product || '').toLowerCase();
@@ -150,16 +192,19 @@ router.post('/installations/enroll', (req, res, next) => {
             code = `AUTO-${sec.randomToken(3).toUpperCase()}`;
           }
         }
-        const hotelName = san.str(body.hotelName, 200, 'hotelName') || `${product.toUpperCase()} installation`;
+        const contact = cleanHotelContact(body);
+        const hotelName = contact.name || `${product.toUpperCase()} installation`;
         const fresh = {
           id: sec.uuid(), hotel_code: code, name: hotelName,
-          owner_name: '-', owner_email: 'unknown@invalid', status: 'active'
+          owner_name: contact.ownerName || '-', owner_email: contact.email || 'unknown@invalid',
+          phone: contact.phone || null, city: contact.city || null, country: contact.country || null,
+          status: 'active'
         };
         let created = true;
         try {
           await db.query(
-            'INSERT INTO hotels (id, hotel_code, name, owner_name, owner_email, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            [fresh.id, fresh.hotel_code, fresh.name, fresh.owner_name, fresh.owner_email, 'active', nowIso, nowIso]
+            'INSERT INTO hotels (id, hotel_code, name, owner_name, owner_email, phone, city, country, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [fresh.id, fresh.hotel_code, fresh.name, fresh.owner_name, fresh.owner_email, fresh.phone, fresh.city, fresh.country, 'active', nowIso, nowIso]
           );
         } catch (err) { created = false; }
         if (created) hotel = fresh;
@@ -187,23 +232,27 @@ router.post('/installations/enroll', (req, res, next) => {
       } else {
         // Fresh hotel: the token authorises a new master hotel record.
         const hotelCode = String(body.hotelCode || '').trim().toUpperCase();
-        const hotelName = san.str(body.hotelName, 200, 'hotelName', true);
+        const contact = cleanHotelContact(body);
+        const hotelName = contact.name || san.str(body.hotelName, 200, 'hotelName', true);
         if (!/^[A-Z0-9][A-Z0-9-]{2,31}$/.test(hotelCode)) throw new san.ValidationError('hotelCode is required and must look like NEX-10001.');
         hotel = await db.one('SELECT * FROM hotels WHERE hotel_code = ?', [hotelCode]);
         if (hotel && hotel.status !== 'active') return jsonError(res, 403, 'Hotel account is suspended.', 'HOTEL_SUSPENDED');
         if (!hotel) {
           hotel = {
             id: sec.uuid(), hotel_code: hotelCode, name: hotelName,
-            owner_name: '-', owner_email: 'unknown@invalid', status: 'active'
+            owner_name: contact.ownerName || '-', owner_email: contact.email || 'unknown@invalid',
+            phone: contact.phone || null, city: contact.city || null, country: contact.country || null,
+            status: 'active'
           };
           await db.query(
-            'INSERT INTO hotels (id, hotel_code, name, owner_name, owner_email, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            [hotel.id, hotel.hotel_code, hotel.name, hotel.owner_name, hotel.owner_email, 'active', nowIso, nowIso]
+            'INSERT INTO hotels (id, hotel_code, name, owner_name, owner_email, phone, city, country, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [hotel.id, hotel.hotel_code, hotel.name, hotel.owner_name, hotel.owner_email, hotel.phone, hotel.city, hotel.country, 'active', nowIso, nowIso]
           );
         }
       }
     }
     if (hotel.status !== 'active') return jsonError(res, 403, 'Hotel account is suspended.', 'HOTEL_SUSPENDED');
+    hotel = await fillHotelContact(hotel, cleanHotelContact(body), nowIso);
 
     let installationId = body.installationUuid ? String(body.installationUuid) : sec.uuid();
     if (!/^[a-f0-9-]{36}$/i.test(installationId)) throw new san.ValidationError('installationUuid must be a UUID.');

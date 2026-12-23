@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node src/server.js",
+    "postinstall": "node scripts/install-scanners.js",
     "migrate": "node src/migrate.js",
     "test": "node test/run-tests.js",
     "scan": "node src/scan-cli.js"

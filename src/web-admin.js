@@ -180,7 +180,7 @@ router.get('/security-intelligence', au.requireAuth('security.view'), wrap(async
       ${engines.map(x => `<tr><td>${e(x.name)}</td><td class="small">${e({ clamav: 'Antivirus and malware signatures', yara: 'Suspicious file pattern rules', trivy: 'Vulnerability, configuration and secret scanning', osv: 'Dependency vulnerability detection', gitleaks: 'Accidental secret detection', zap: 'Authorised web application testing (passive baseline)' }[x.name])}</td>
         <td>${e(x.license)}</td><td class="small">${e(x.platforms.join(', '))}</td><td>${badge(x.available ? 'ok' : 'unknown')}</td></tr>`).join('')}
       </table>
-      <p class="small muted">Scanner database updates are handled by each tool (for example freshclam). The central server never deletes, quarantines or modifies hotel files. Local scans run on the hotel computer and send only sanitised findings and file hashes.</p>
+      <p class="small muted">Trivy, Gitleaks and OSV-Scanner are installed automatically on the Linux central server with verified downloads. ClamAV, YARA and ZAP are optional system packages; install them on the server to use them here, or run that scan on the hotel computer. Scanner database updates are handled by each tool (for example freshclam). The central server never deletes, quarantines or modifies hotel files. Local scans run on the hotel computer and send only sanitised findings and file hashes.</p>
       ${canScan ? `<h2>Run a central scan</h2>
       <form method="post" action="/scanners/run">${csrf(req.auth)}
         <div class="filters">

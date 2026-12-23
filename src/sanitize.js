@@ -175,7 +175,7 @@ function rejectUnknownKeys(object, allowed, label = 'payload') {
   if (!object || typeof object !== 'object' || Array.isArray(object)) throw new ValidationError(`${label} must be an object.`);
   for (const key of Object.keys(object)) {
     if (!allowed.includes(key)) throw new ValidationError(`Unknown field "${key}" in ${label}.`);
-    if (FORBIDDEN_KEY.test(key) && !['errorTitle', 'title', 'name', 'runtimeVersion', 'appVersion', 'product', 'hotelName', 'domain', 'installationName', 'enrollmentToken'].includes(key)) {
+    if (FORBIDDEN_KEY.test(key) && !['errorTitle', 'title', 'name', 'runtimeVersion', 'appVersion', 'product', 'hotelName', 'hotelEmail', 'hotelPhone', 'ownerName', 'hotelCity', 'hotelCountry', 'domain', 'installationName', 'enrollmentToken'].includes(key)) {
       throw new ValidationError(`Field "${key}" is not allowed.`);
     }
   }

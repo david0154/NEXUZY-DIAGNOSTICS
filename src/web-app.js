@@ -142,7 +142,7 @@ router.get('/hotels', au.requireAuth('hotels.view'), wrap(async (req, res) => {
       return `<tr><td><code>${e(h.hotel_code)}</code></td><td>${e(h.name)}<div class="small muted">${e(h.id)}</div></td>
         <td>${e(h.owner_name)}<div class="small muted">${e(h.owner_email)}</div></td>
         <td class="small">${e(h.phone || '')} ${e(h.city || '')} ${e(h.country || '')}</td>
-        <td>${e(stat.n)}</td><td>${e(stat.online)}</td><td>${badge(h.status)}</td><td class="small muted">${e(h.created_at)}</td></tr>`;
+        <td>${e(stat.n)}</td><td>${e(stat.online)}</td><td>${badge(h.status)}${manage ? ` <a class="small" href="/hotels/${e(h.id)}/edit">Edit</a>` : ''}</td><td class="small muted">${e(h.created_at)}</td></tr>`;
     }).join('') || '<tr><td colspan="8" class="muted">No hotels yet. Create one, then create an enrollment token in Settings.</td></tr>'}
     </table>`;
   render(req, res, 'Hotels', '/hotels', body);
@@ -168,6 +168,47 @@ router.post('/hotels/create', au.requireAuth('hotels.manage'), wrap(async (req, 
   );
   await au.writeAudit(req.auth.user, 'hotel.created', 'hotel', id, { hotelCode: code, name }, req.ip);
   res.redirect(`/hotels?message=${encodeURIComponent('Hotel created. Create an enrollment token in Settings to connect installations.')}`);
+}));
+
+router.get('/hotels/:id/edit', au.requireAuth('hotels.manage'), wrap(async (req, res) => {
+  const hotel = await db.one('SELECT * FROM hotels WHERE id = ?', [req.params.id]);
+  if (!hotel) return res.redirect('/hotels?error=' + encodeURIComponent('Hotel not found.'));
+  const ownerName = hotel.owner_name === '-' ? '' : (hotel.owner_name || '');
+  const ownerEmail = hotel.owner_email === 'unknown@invalid' ? '' : (hotel.owner_email || '');
+  const body = `
+    <h1>Edit hotel ${e(hotel.hotel_code)}</h1>
+    <p class="small muted">Contact details saved here are shown on the Hotels page. An installation can fill blank fields during enrollment, but it never overwrites values you save here.</p>
+    <div class="panel"><form method="post" action="/hotels/${e(hotel.id)}/update">${csrf(req.auth)}
+      <div class="filters">
+        <div><label>Hotel name</label><input name="name" required maxlength="200" value="${e(hotel.name || '')}"></div>
+        <div><label>Owner or manager name</label><input name="ownerName" maxlength="160" value="${e(ownerName)}"></div>
+        <div><label>Contact email</label><input type="email" name="ownerEmail" maxlength="190" value="${e(ownerEmail)}"></div>
+        <div><label>Phone</label><input name="phone" maxlength="40" value="${e(hotel.phone || '')}"></div>
+        <div><label>City</label><input name="city" maxlength="80" value="${e(hotel.city || '')}"></div>
+        <div><label>Country</label><input name="country" maxlength="80" value="${e(hotel.country || '')}"></div>
+      </div>
+      <button type="submit">Save hotel details</button> <a class="btn secondary" href="/hotels">Cancel</a>
+    </form></div>`;
+  render(req, res, 'Edit hotel', '/hotels', body);
+}));
+
+router.post('/hotels/:id/update', au.requireAuth('hotels.manage'), wrap(async (req, res) => {
+  if (!csrfOk(req, res, '/hotels')) return;
+  const hotel = await db.one('SELECT * FROM hotels WHERE id = ?', [req.params.id]);
+  if (!hotel) return res.redirect('/hotels?error=' + encodeURIComponent('Hotel not found.'));
+  const clean = (value, max) => String(value || '').trim().slice(0, max);
+  const name = clean(req.body.name, 200);
+  const ownerName = clean(req.body.ownerName, 160) || '-';
+  const ownerEmail = clean(req.body.ownerEmail, 190).toLowerCase();
+  if (!name) return res.redirect(`/hotels/${hotel.id}/edit?error=` + encodeURIComponent('Hotel name is required.'));
+  if (ownerEmail && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(ownerEmail)) return res.redirect(`/hotels/${hotel.id}/edit?error=` + encodeURIComponent('Enter a valid email address.'));
+  await db.query(
+    'UPDATE hotels SET name = ?, owner_name = ?, owner_email = ?, phone = ?, city = ?, country = ?, updated_at = ? WHERE id = ?',
+    [name, ownerName, ownerEmail || 'unknown@invalid', clean(req.body.phone, 40) || null, clean(req.body.city, 80) || null,
+      clean(req.body.country, 80) || null, sec.now(), hotel.id]
+  );
+  await au.writeAudit(req.auth.user, 'hotel.updated', 'hotel', hotel.id, { name }, req.ip);
+  res.redirect('/hotels?message=' + encodeURIComponent('Hotel details saved.'));
 }));
 
 router.post('/hotels/:id/status', au.requireAuth('hotels.manage'), wrap(async (req, res) => {

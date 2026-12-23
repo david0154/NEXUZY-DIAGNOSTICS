@@ -1,4 +1,5 @@
 const { spawnSync } = require('child_process');
+const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const db = require('../db');
@@ -7,51 +8,72 @@ const san = require('../sanitize');
 
 // Scanner adapters. All tools are optional. Nothing here deletes, quarantines
 // or modifies scanned files. Scans run locally where the tool is installed.
+const BUNDLED_BIN_DIR = process.env.NEXUZY_SCANNER_DIR || path.join(__dirname, '..', '..', 'bin');
+
 const ENGINES = {
   clamav: {
-    binary: process.env.CLAMSCAN_BIN || 'clamscan',
+    binary: 'clamscan', envBin: 'CLAMSCAN_BIN',
     license: 'GPL-2.0',
     platforms: ['Windows', 'Linux', 'macOS'],
     args: target => ['--infected', '--no-summary', '--recursive', target]
   },
   yara: {
-    binary: process.env.YARA_BIN || 'yara',
+    binary: 'yara', envBin: 'YARA_BIN',
     license: 'BSD-3-Clause',
     platforms: ['Windows', 'Linux', 'macOS'],
     requiresRules: true,
     args: (target, rules) => ['-s', rules || process.env.YARA_RULES || '', target]
   },
   trivy: {
-    binary: process.env.TRIVY_BIN || 'trivy',
+    binary: 'trivy', envBin: 'TRIVY_BIN',
     license: 'Apache-2.0',
     platforms: ['Windows', 'Linux', 'macOS'],
     args: (target, kind) => (kind === 'config' ? ['config', '--format', 'json', target] : ['fs', '--scanners', 'vuln,secret,misconfig', '--format', 'json', target])
   },
   osv: {
-    binary: process.env.OSV_SCANNER_BIN || 'osv-scanner',
+    binary: 'osv-scanner', envBin: 'OSV_SCANNER_BIN',
     license: 'Apache-2.0',
     platforms: ['Linux', 'macOS', 'Windows'],
-    args: target => ['--format', 'json', '-r', target]
+    // OSV-Scanner v2 uses subcommands; v1 bare flags no longer work.
+    args: target => ['scan', 'source', '-r', '--format', 'json', target]
   },
   gitleaks: {
-    binary: process.env.GITLEAKS_BIN || 'gitleaks',
+    binary: 'gitleaks', envBin: 'GITLEAKS_BIN',
     license: 'MIT',
     platforms: ['Windows', 'Linux', 'macOS'],
     args: target => ['detect', '--no-git', '--source', target, '--report-format', 'json', '--report-path', '-', '--redact']
   },
   zap: {
-    binary: process.env.ZAP_BIN || 'zap.sh',
+    binary: 'zap.sh', envBin: 'ZAP_BIN',
     license: 'Apache-2.0',
     platforms: ['Linux', 'macOS', 'Docker', 'Windows'],
     args: target => ['-cmd', '-quickurl', target, '-quickprogress', '-quickout', path.join(os.tmpdir(), `zap-quick-${Date.now()}.json`)]
   }
 };
 
-function binaryAvailable(name) {
-  const bin = ENGINES[name] && ENGINES[name].binary;
-  if (!bin) return false;
-  const check = process.platform === 'win32' ? 'where' : 'which';
+// Find the scanner program: explicit env path, then the bundled copy that
+// scripts/install-scanners.js puts in bin/, then the normal system command.
+function binaryPath(name) {
+  const info = ENGINES[name];
+  if (!info) return null;
+  const override = info.envBin ? String(process.env[info.envBin] || '').trim() : '';
+  if (override) return override;
+  const bundled = path.join(BUNDLED_BIN_DIR, info.binary);
   try {
+    if (fs.existsSync(bundled)) return bundled;
+  } catch (err) { /* ignore */ }
+  return info.binary;
+}
+
+function binaryAvailable(name) {
+  const bin = binaryPath(name);
+  if (!bin) return false;
+  try {
+    if (path.isAbsolute(bin) || bin.includes(path.sep) || bin.includes('/')) {
+      const stat = fs.statSync(bin);
+      return stat.isFile() && stat.size > 1024;
+    }
+    const check = process.platform === 'win32' ? 'where' : 'which';
     const result = spawnSync(check, [bin], { encoding: 'utf8', timeout: 4000, windowsHide: true });
     return result.status === 0 && Boolean(String(result.stdout || '').trim());
   } catch (err) {
@@ -62,7 +84,7 @@ function binaryAvailable(name) {
 function engineStatus() {
   return Object.entries(ENGINES).map(([name, info]) => ({
     name,
-    binary: info.binary,
+    binary: binaryPath(name),
     license: info.license,
     platforms: info.platforms,
     requiresRules: Boolean(info.requiresRules),
@@ -193,7 +215,14 @@ async function runScan(scanner, target, options = {}) {
   let findings = [];
   let error = null;
   try {
-    const result = spawnSync(engine.binary, args, { encoding: 'utf8', timeout: 10 * 60 * 1000, maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+    const bin = binaryPath(scanner);
+    const env = { ...process.env };
+    // Trivy keeps its vulnerability database in a cache folder. Use a temp
+    // folder when the service home is read-only.
+    if (scanner === 'trivy' && !env.TRIVY_CACHE_DIR) {
+      env.TRIVY_CACHE_DIR = path.join(os.tmpdir(), 'nexuzy-trivy-cache');
+    }
+    const result = spawnSync(bin, args, { encoding: 'utf8', timeout: 10 * 60 * 1000, maxBuffer: 16 * 1024 * 1024, windowsHide: true, env });
     if (result.error) throw result.error;
     // Many scanners exit with code 1 when they find something. Parse stdout anyway.
     if (![0, 1].includes(result.status) && result.status !== null) {
