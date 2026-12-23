@@ -26,12 +26,23 @@ const isTest = env.NODE_ENV === 'test';
 let appKey = env.APP_KEY || '';
 if (!appKey) {
   if (env.NODE_ENV === 'production') {
-    throw new Error('APP_KEY is required in production. Set a 32+ byte random hex value.');
+    throw new Error('APP_KEY is required in production. Add it to the service environment variables. Generate one with: node -e "console.log(require(\'crypto\').randomBytes(48).toString(\'hex\'))"');
   }
   appKey = crypto.randomBytes(48).toString('hex');
 }
 if (appKey.length < 32) {
   throw new Error('APP_KEY must be at least 32 characters.');
+}
+
+// Report every missing required variable at once, before the server starts.
+const dbDriver = env.DB_DRIVER || (isTest ? 'memory' : 'pg');
+if (env.NODE_ENV === 'production') {
+  const missing = [];
+  if (!env.DATABASE_URL && dbDriver !== 'memory') missing.push('DATABASE_URL');
+  if (!env.BASE_URL) missing.push('BASE_URL');
+  if (missing.length) {
+    throw new Error('Missing required environment variables: ' + missing.join(', ') + '. Add them to the service environment variables and deploy again.');
+  }
 }
 
 const config = {
@@ -40,7 +51,7 @@ const config = {
   baseUrl: (env.BASE_URL || 'https://nx.onvoroa.com').replace(/\/+$/, ''),
   nodeEnv: env.NODE_ENV || 'development',
   isTest,
-  dbDriver: env.DB_DRIVER || (isTest ? 'memory' : 'pg'),
+  dbDriver,
   databaseUrl: env.DATABASE_URL || '',
   appKey,
   setupToken: env.DIAGNOSTICS_SETUP_TOKEN || '',

@@ -34,6 +34,19 @@ Set these in the web service settings:
 - Optional: `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL`
 - Optional: `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`, `SMTP_SECURE`
 
+If the deploy log shows `APP_KEY is required in production`, the service
+environment variables are missing. Add all variables from section 2 in the
+host panel, then deploy again. The server checks `APP_KEY`, `DATABASE_URL`
+and `BASE_URL` at start and reports every missing name in one error message.
+
+Room to run: `package.json` and `.nvmrc` request Node 20, because `nodemailer`
+10 needs Node 20. If the build log shows `node: v18...`, set the Node version
+of the service to 20 in the host panel and deploy again.
+
+Voroa installs dependencies from `package.json` before it runs the build
+command. To avoid a double install, leave the build command empty or use
+`npm ci --omit=dev` as documented.
+
 ## 3. Custom domain
 
 Add `nx.onvoroa.com` as the custom domain of the web service and create the
