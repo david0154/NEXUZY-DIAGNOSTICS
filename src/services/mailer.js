@@ -103,7 +103,7 @@ async function sendCriticalNotification(item) {
       await sendMail({
         to,
         subject: `[Nexuzy Diagnostics] ${item.severity || 'notice'}: ${String(item.title || '').slice(0, 120)}`,
-        text: `${item.title || ''}\n\n${item.body || ''}\n\nOpen https://diagnostics.getvoroa.com/notifications for details.`,
+        text: `${item.title || ''}\n\n${item.body || ''}\n\nOpen https://nx.onvoroa.com/notifications for details.`,
         template: 'critical_alert'
       });
     }

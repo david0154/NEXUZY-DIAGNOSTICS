@@ -37,7 +37,7 @@ if (appKey.length < 32) {
 const config = {
   port: Number(env.PORT || 8090),
   host: env.HOST || '0.0.0.0',
-  baseUrl: (env.BASE_URL || 'https://diagnostics.getvoroa.com').replace(/\/+$/, ''),
+  baseUrl: (env.BASE_URL || 'https://nx.onvoroa.com').replace(/\/+$/, ''),
   nodeEnv: env.NODE_ENV || 'development',
   isTest,
   dbDriver: env.DB_DRIVER || (isTest ? 'memory' : 'pg'),

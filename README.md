@@ -5,8 +5,9 @@ It receives sanitized diagnostic data from pre-integrated installations, shows
 it in a protected dashboard, and supports AI analysis, security findings and
 notifications.
 
-Intended host: `https://diagnostics.getvoroa.com` (GetVoroa web service plus
-managed PostgreSQL).
+Public host: `https://nx.onvoroa.com` (Voroa web service plus managed
+PostgreSQL). See [docs/CENTRAL_DIAGNOSTICS.md](../docs/CENTRAL_DIAGNOSTICS.md)
+for the full deployment guide.
 
 ## What it collects
 
@@ -47,7 +48,7 @@ mandatory; recovery codes are shown once.
 | --- | --- |
 | `NODE_ENV` | `production` on the server |
 | `PORT` | HTTP port (default `3000`) |
-| `BASE_URL` | Public URL, e.g. `https://diagnostics.getvoroa.com` |
+| `BASE_URL` | Public URL, e.g. `https://nx.onvoroa.com` |
 | `DATABASE_URL` | PostgreSQL connection string (managed database) |
 | `DB_DRIVER` | `pg` for PostgreSQL, `memory` for local tests |
 | `APP_KEY` | 32+ random characters. Encrypts stored secrets |
@@ -56,7 +57,7 @@ mandatory; recovery codes are shown once.
 | `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL` | Optional OpenAI-compatible provider |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | Optional email notices |
 
-Agents use built-in defaults (`https://diagnostics.getvoroa.com`, product
+Agents use built-in defaults (`https://nx.onvoroa.com`, product
 `pms` or `booking`). A deployment admin can override them with
 `NEXUZY_DIAGNOSTICS_URL`, `NEXUZY_DIAGNOSTICS_PRODUCT`,
 `NEXUZY_DIAGNOSTICS_ENROLLMENT_TOKEN`, `NEXUZY_DIAGNOSTICS_HOTEL_CODE` and

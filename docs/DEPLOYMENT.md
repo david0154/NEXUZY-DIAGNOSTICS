@@ -1,8 +1,13 @@
-# Deployment on GetVoroa
+# Deployment on Voroa (https://nx.onvoroa.com)
+
+The public URL of the central service is `https://nx.onvoroa.com`.
 
 The central service runs as a Node.js web service and uses a managed
 PostgreSQL database. Keep this code in a separate private repository. Never
 commit `.env`, keys, setup tokens or installation credentials.
+
+See also `docs/CENTRAL_DIAGNOSTICS.md` in the main repository for the steps
+that connect Nexuzy PMS and Nexuzy Booking.
 
 ## 1. Build and run
 
@@ -21,7 +26,7 @@ Set these in the web service settings:
 
 - `NODE_ENV=production`
 - `PORT` (use the port the host provides)
-- `BASE_URL=https://diagnostics.getvoroa.com`
+- `BASE_URL=https://nx.onvoroa.com`
 - `DATABASE_URL` (from the managed PostgreSQL service; copy as given)
 - `APP_KEY` (32+ random characters; keep a backup in a password manager)
 - `DIAGNOSTICS_SETUP_TOKEN` (one-time random token, 32+ characters)
@@ -31,13 +36,18 @@ Set these in the web service settings:
 
 ## 3. Custom domain
 
-Add `diagnostics.getvoroa.com` as the custom domain of the web service and
-create the DNS record that the host shows. Wait for HTTPS to become active.
-The server redirects HTTP to HTTPS when `BASE_URL` starts with `https://`.
+Add `nx.onvoroa.com` as the custom domain of the web service and create the
+DNS record that the host shows. Wait for HTTPS to become active. The server
+redirects HTTP to HTTPS when `BASE_URL` starts with `https://`.
+
+The DNS record may already exist (Cloudflare shows a `503` page with the text
+`no available server`). That page means the domain exists but no web service
+is connected to it yet. Attach the domain to the running web service in the
+host panel.
 
 ## 4. First administrator
 
-1. Open `https://diagnostics.getvoroa.com/setup`.
+1. Open `https://nx.onvoroa.com/setup`.
 2. Enter `DIAGNOSTICS_SETUP_TOKEN`.
 3. Create the super administrator account. The password is stored as a hash.
 4. Enroll two-factor authentication with an authenticator app. Save the
