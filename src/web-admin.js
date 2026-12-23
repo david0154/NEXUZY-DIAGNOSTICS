@@ -221,7 +221,12 @@ router.post('/scanners/run', au.requireAuth('settings.manage'), wrap(async (req,
 router.get('/ai-diagnostics', au.requireAuth('ai.run'), wrap(async (req, res) => {
   const cfg = await ai.getConfig();
   const usage = await ai.usage();
-  const crashes = await db.query('SELECT DISTINCT fingerprint, error_title, product FROM crash_reports ORDER BY last_seen_at DESC LIMIT 50');
+  // GROUP BY instead of SELECT DISTINCT: PostgreSQL requires ORDER BY columns
+  // to be in the SELECT list when DISTINCT is used.
+  const crashes = await db.query(
+    `SELECT fingerprint, MAX(error_title) AS error_title, MAX(product) AS product, MAX(last_seen_at) AS last_seen
+     FROM crash_reports GROUP BY fingerprint ORDER BY last_seen DESC LIMIT 50`
+  );
   const findings = await db.query('SELECT id, title, finding_type FROM security_findings ORDER BY last_seen_at DESC LIMIT 50');
   const events = await db.query('SELECT id, title, product FROM diagnostic_events ORDER BY created_at DESC LIMIT 50');
   const analyses = await db.query('SELECT * FROM ai_analysis ORDER BY created_at DESC LIMIT 15');

@@ -481,21 +481,31 @@ router.get('/system-health', au.requireAuth('health.view'), wrap(async (req, res
     const snap = await db.one('SELECT * FROM health_snapshots WHERE installation_id = ? ORDER BY captured_at DESC LIMIT 1', [inst.id]);
     rows.push({ inst, snap });
   }
+  const metric = (value, digits = 1) => (typeof value === 'number' && Number.isFinite(value) ? (Math.round(value * 10 ** digits) / 10 ** digits).toString() : '');
+  const mbText = (mb) => (typeof mb === 'number' && Number.isFinite(mb) ? (mb >= 1024 ? `${metric(mb / 1024, 1)} GB` : `${metric(mb, 0)} MB`) : '');
+  const parseDetails = (snap) => { try { const d = JSON.parse((snap && snap.details) || '{}'); return d && typeof d === 'object' ? d : {}; } catch (err) { return {}; } };
   const body = `
     <h1>System Health</h1>
-    <p class="muted small">Latest health snapshot for each installation. An installation is online when it sent a heartbeat in the last 15 minutes.</p>
-    <table><tr><th>Hotel / Installation</th><th>Product</th><th>Connection</th><th>Runtime</th><th>Database</th><th>CPU band</th><th>Memory band</th><th>Disk band</th><th>Captured</th></tr>
-    ${rows.map(({ inst, snap }) => `<tr>
+    <p class="muted small">Latest health snapshot for each installation. An installation is online when it sent a heartbeat in the last 15 minutes. Bands: CPU warning at 70% and critical at 90%; memory warning at 80% and critical at 92%; disk warning at 85% used and critical at 93% used.</p>
+    <table><tr><th>Hotel / Installation</th><th>Product</th><th>Connection</th><th>Runtime</th><th>Database</th><th>CPU</th><th>Memory</th><th>Disk</th><th>Captured</th></tr>
+    ${rows.map(({ inst, snap }) => {
+      const d = parseDetails(snap);
+      const cpuLine = [d.cpuUsagePct != null ? `${metric(d.cpuUsagePct)}% used` : '', d.processors != null ? `${metric(d.processors, 0)} cores` : '', d.loadAvg1 != null ? `load ${metric(d.loadAvg1, 2)}` : ''].filter(Boolean).join(' · ');
+      const memLine = d.memoryTotalMb != null ? `${mbText(d.memoryUsedMb)} of ${mbText(d.memoryTotalMb)}${d.memoryUsedPct != null ? ` (${metric(d.memoryUsedPct)}%)` : ''}` : '';
+      const diskLine = d.diskTotalGb != null ? `${metric(d.diskFreeGb)} GB free of ${metric(d.diskTotalGb)} GB${d.diskUsedPct != null ? ` (${metric(d.diskUsedPct)}% used)` : ''}` : '';
+      const runtimeLine = [snap ? snap.runtime_version || '' : '', snap && snap.os ? `${snap.os}${snap.arch ? '/' + snap.arch : ''}` : '', d.uptimeHours != null ? `up ${metric(d.uptimeHours, 1)} h` : ''].filter(Boolean).join(' · ');
+      return `<tr>
       <td>${e(inst.hotel_name || '')}<div class="small muted">${e(inst.name || inst.id)}</div></td>
       <td>${e(String(inst.product).toUpperCase())}<div class="small muted">${e(inst.app_version || '')}</div></td>
       <td>${badge(isOnline(inst) ? 'online' : 'offline')}<div class="small muted">${e(inst.last_heartbeat_at || 'never')}</div></td>
-      <td>${snap ? badge(snap.runtime_ok ? 'ok' : 'failed') : badge('unknown')}<div class="small muted">${e(snap ? snap.runtime_version || '' : '')}</div></td>
+      <td>${snap ? badge(snap.runtime_ok ? 'ok' : 'failed') : badge('unknown')}<div class="small muted">${e(runtimeLine)}</div></td>
       <td>${snap ? badge(snap.database_ok ? 'ok' : 'failed') : badge('unknown')}</td>
-      <td>${snap ? badge(snap.cpu_band) : badge('unknown')}</td>
-      <td>${snap ? badge(snap.memory_band) : badge('unknown')}</td>
-      <td>${snap ? badge(snap.disk_band) : badge('unknown')}</td>
+      <td>${snap ? badge(snap.cpu_band) : badge('unknown')}<div class="small">${e(cpuLine)}</div>${d.cpuModel ? `<div class="small muted">${e(d.cpuModel)}</div>` : ''}</td>
+      <td>${snap ? badge(snap.memory_band) : badge('unknown')}<div class="small">${e(memLine)}</div></td>
+      <td>${snap ? badge(snap.disk_band) : badge('unknown')}<div class="small">${e(diskLine)}</div></td>
       <td class="small muted">${e(snap ? snap.captured_at : '')}</td>
-    </tr>`).join('') || '<tr><td colspan="9" class="muted">No installations yet.</td></tr>'}
+    </tr>`;
+    }).join('') || '<tr><td colspan="9" class="muted">No installations yet.</td></tr>'}
     </table>`;
   render(req, res, 'System Health', '/system-health', body);
 }));
