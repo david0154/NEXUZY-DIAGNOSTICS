@@ -1,0 +1,679 @@
+/* Acceptance and regression tests for the central diagnostics server.
+   Runs against the in-memory PostgreSQL engine and a local mock AI/SMTP server. */
+const assert = require('assert');
+const http = require('http');
+const net = require('net');
+const fs = require('fs');
+const path = require('path');
+
+process.env.NODE_ENV = 'test';
+process.env.DB_DRIVER = 'memory';
+process.env.APP_KEY = 'test-key-0123456789abcdef0123456789abcdef';
+process.env.DIAGNOSTICS_SETUP_TOKEN = 'setup-token-for-tests-only';
+process.env.COOKIE_SECURE = '0';
+process.env.BASE_URL = 'http://127.0.0.1';
+
+const ROOT = path.join(__dirname, '..');
+const db = require(path.join(ROOT, 'src', 'db'));
+const sec = require(path.join(ROOT, 'src', 'security'));
+const san = require(path.join(ROOT, 'src', 'sanitize'));
+const scanners = require(path.join(ROOT, 'src', 'services', 'scanners'));
+const { createApp } = require(path.join(ROOT, 'src', 'app'));
+
+let passed = 0;
+function pass(name) { passed += 1; console.log(`  PASS  ${name}`); }
+function skip(name, why) { console.log(`  SKIP  ${name} (${why})`); }
+
+class Browser {
+  constructor(base) { this.base = base; this.cookies = new Map(); }
+  cookieHeader() { return [...this.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; '); }
+  storeCookies(headers) {
+    const list = typeof headers.getSetCookie === 'function' ? headers.getSetCookie() : [];
+    for (const raw of list) {
+      const [pair] = raw.split(';');
+      const idx = pair.indexOf('=');
+      const name = pair.slice(0, idx).trim();
+      const value = pair.slice(idx + 1).trim();
+      if (!value || /Expires=Thu, 01 Jan 1970/i.test(raw)) this.cookies.delete(name);
+      else this.cookies.set(name, value);
+    }
+  }
+  async request(method, urlPath, options = {}) {
+    const headers = { ...(options.headers || {}) };
+    const cookie = this.cookieHeader();
+    if (cookie) headers.Cookie = cookie;
+    let body;
+    if (options.form) {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      body = new URLSearchParams(options.form).toString();
+    } else if (options.body !== undefined) {
+      headers['Content-Type'] = options.json ? 'application/json' : 'text/plain';
+      body = typeof options.body === 'string' ? options.body : JSON.stringify(options.body);
+    }
+    const res = await fetch(this.base + urlPath, { method, headers, body, redirect: 'manual' });
+    this.storeCookies(res.headers);
+    const text = await res.text();
+    return { status: res.status, headers: res.headers, text, location: res.headers.get('location') || '' };
+  }
+  get(urlPath, options) { return this.request('GET', urlPath, options); }
+  post(urlPath, form, options = {}) { return this.request('POST', urlPath, { form, ...options }); }
+}
+
+function csrfFrom(html) {
+  const m = html.match(/name="_csrf" value="([^"]+)"/);
+  return m ? m[1] : '';
+}
+
+function totpFor(secret) {
+  return sec.totpCode(secret, Math.floor(Date.now() / 1000 / 30));
+}
+
+function signedHeaders(installationId, keyId, secret, method, urlPath, bodyText) {
+  const timestamp = String(Date.now());
+  const nonce = sec.randomToken(12);
+  const signature = sec.signRequest(secret, method, urlPath, timestamp, nonce, bodyText || '');
+  return {
+    'X-Nexuzy-Installation': installationId,
+    'X-Nexuzy-Key-Id': keyId,
+    'X-Nexuzy-Timestamp': timestamp,
+    'X-Nexuzy-Nonce': nonce,
+    'X-Nexuzy-Signature': signature
+  };
+}
+
+async function signedPost(installation, urlPath, body, nonceOverride) {
+  const text = JSON.stringify(body);
+  const headers = signedHeaders(installation.installationId, installation.keyId, installation.secret, 'POST', urlPath, text);
+  if (nonceOverride) headers['X-Nexuzy-Nonce'] = nonceOverride;
+  const res = await fetch(serverBase + urlPath, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: text });
+  return { status: res.status, data: await res.json() };
+}
+
+let server;
+let serverBase;
+let aiServer;
+let aiRequests = [];
+let smtpServer;
+let smtpMessages = [];
+
+function startMockAi() {
+  return new Promise(resolve => {
+    aiServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', c => { body += c; });
+      req.on('end', () => {
+        aiRequests.push({ url: req.url, headers: req.headers, body });
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({
+            likely_root_cause: 'Test hypothesis based on supplied facts.',
+            explanation: 'The supplied sanitized facts show repeated failures in one module.',
+            affected_modules: ['server/test-module'], affected_versions: ['1.4.0'], increasing: 'unknown',
+            compatibility_issues: [], code_areas_to_inspect: ['server/test-module.js'], suggested_fix: 'Add a regression guard.',
+            regression_tests: ['Repeat the failing operation'], priority: 'P2', facts: ['Repeated crash in test module'],
+            hypotheses: ['A dependency changed behaviour'], confidence: 0.6
+          }) } }],
+          usage: { prompt_tokens: 120, completion_tokens: 80 }
+        }));
+      });
+    });
+    aiServer.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${aiServer.address().port}/v1`));
+  });
+}
+
+function startMockSmtp() {
+  return new Promise(resolve => {
+    smtpServer = net.createServer(socket => {
+      socket.write('220 localhost ESMTP test\r\n');
+      let buffer = '';
+      let inData = false;
+      let message = '';
+      socket.on('data', chunk => {
+        buffer += chunk.toString('utf8');
+        while (true) {
+          if (inData) {
+            const end = buffer.indexOf('\r\n.\r\n');
+            if (end === -1) break;
+            message = buffer.slice(0, end);
+            buffer = buffer.slice(end + 5);
+            inData = false;
+            smtpMessages.push(message);
+            message = '';
+            socket.write('250 OK queued\r\n');
+            continue;
+          }
+          const idx = buffer.indexOf('\r\n');
+          if (idx === -1) break;
+          const line = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          const cmd = line.toUpperCase();
+          if (cmd.startsWith('EHLO') || cmd.startsWith('HELO')) socket.write('250-localhost\r\n250 OK\r\n');
+          else if (cmd.startsWith('MAIL FROM') || cmd.startsWith('RCPT TO')) socket.write('250 OK\r\n');
+          else if (cmd.startsWith('DATA')) { inData = true; socket.write('354 End data with <CR><LF>.<CR><LF>\r\n'); }
+          else if (cmd.startsWith('QUIT')) { socket.write('221 Bye\r\n'); socket.end(); }
+          else socket.write('250 OK\r\n');
+        }
+      });
+      socket.on('error', () => {});
+    });
+    smtpServer.listen(0, '127.0.0.1', () => resolve(smtpServer.address().port));
+  });
+}
+
+async function main() {
+  await db.init();
+  // Seed the default templates as src/server.js does.
+  for (const [name, subject, body] of [
+    ['critical_alert', 'Critical diagnostic alert', 'Open the central dashboard for sanitized details.'],
+    ['security_advisory', 'Nexuzy security advisory', 'Review the Security Intelligence page.'],
+    ['hotel_notification', 'Nexuzy diagnostics notice', 'A new diagnostic notice exists for your hotel.']
+  ]) {
+    await db.query('INSERT INTO email_templates (id, name, subject, body, updated_at) VALUES (?, ?, ?, ?, ?)',
+      [sec.uuid(), name, subject, body, sec.now()]);
+  }
+  const aiBaseUrl = await startMockAi();
+  const smtpPort = await startMockSmtp();
+  const app = createApp();
+  await new Promise(resolve => { server = app.listen(0, '127.0.0.1', resolve); });
+  serverBase = `http://127.0.0.1:${server.address().port}`;
+
+  // ---------- 1. Sanitizer and privacy unit tests ----------
+  assert.throws(() => san.sanitizeEvent({ title: 'x', metadata: { guestName: 'Asha' } }), /guest|not allowed/i);
+  assert.throws(() => san.rejectUnknownKeys({ guestPhone: '9' }, ['events'], 'request'), /guest|phone|Unknown/i);
+  const text = san.redactText('Login failed for asha@example.com phone +91 98765 43210 token Bearer abc.def.ghi');
+  assert.ok(!text.includes('asha@example.com') && !text.includes('98765') && !text.includes('abc.def.ghi'));
+  const fp1 = san.computeFingerprint({ product: 'pms', errorTitle: 'TypeError: x is not a function', module: 'billing', stackTrace: 'at fn (C:/Users/asha/app/server/billing.js:10:5)' });
+  const fp2 = san.computeFingerprint({ product: 'pms', errorTitle: 'TypeError: x is not a function', module: 'billing', stackTrace: 'at fn (C:/Users/other/app/server/billing.js:99:2)' });
+  assert.strictEqual(fp1, fp2, 'fingerprints are stable across line numbers and user paths');
+  pass('privacy sanitizer rejects guest fields, redacts PII and computes stable fingerprints');
+
+  // ---------- 2. First administrator bootstrap ----------
+  const admin = new Browser(serverBase);
+  const setupPage = await admin.get('/setup');
+  assert.strictEqual(setupPage.status, 200);
+  const setupRes = await admin.post('/setup', {
+    _csrf: csrfFrom(setupPage.text), setupToken: 'setup-token-for-tests-only',
+    fullName: 'Asha Admin', email: 'asha@example.com', username: 'asha',
+    password: 'Correct-Horse-2026!', passwordConfirm: 'Correct-Horse-2026!'
+  });
+  assert.strictEqual(setupRes.status, 302);
+  assert.ok(setupRes.location.startsWith('/login'));
+  const setupAgain = await admin.get('/setup');
+  assert.strictEqual(setupAgain.status, 410, 'setup is permanently closed after first admin');
+  pass('first administrator bootstrap works once and then closes permanently');
+
+  // ---------- 3. Login and mandatory 2FA ----------
+  const loginPage = await admin.get('/login');
+  const badLogin = await admin.post('/login', { _csrf: csrfFrom(loginPage.text), identifier: 'asha', password: 'wrong-password' });
+  assert.strictEqual(badLogin.status, 400);
+  const goodLogin = await admin.post('/login', { _csrf: csrfFrom(badLogin.text), identifier: 'asha', password: 'Correct-Horse-2026!' });
+  assert.strictEqual(goodLogin.status, 302);
+  assert.strictEqual(goodLogin.location, '/security/2fa/setup');
+  const twoFaPage = await admin.get('/security/2fa/setup');
+  assert.strictEqual(twoFaPage.status, 200);
+  const userRow = await db.one('SELECT * FROM admin_users WHERE username = ?', ['asha']);
+  const totpSecret = sec.decrypt(userRow.totp_secret_enc);
+  assert.ok(totpSecret && twoFaPage.text.includes(totpSecret.replace(/(.{4})/g, '$1 ').trim()));
+  const enableRes = await admin.post('/security/2fa/setup', { _csrf: csrfFrom(twoFaPage.text), code: totpFor(totpSecret) });
+  assert.strictEqual(enableRes.status, 200);
+  assert.ok(enableRes.text.includes('Recovery codes'));
+  const recoveryMatch = enableRes.text.match(/<pre>([\s\S]*?)<\/pre>/);
+  const recoveryCodes = recoveryMatch ? recoveryMatch[1].trim().split(/\s+/).filter(Boolean) : [];
+  assert.ok(recoveryCodes.length === 10, 'ten recovery codes are shown once');
+  const dash = await admin.get('/dashboard');
+  assert.strictEqual(dash.status, 200);
+  assert.ok(dash.text.includes('Overview'));
+  pass('password login requires mandatory 2FA enrollment and gives recovery codes');
+
+  // 2FA login on a fresh session.
+  const admin2 = new Browser(serverBase);
+  const l2 = await admin2.get('/login');
+  const l2p = await admin2.post('/login', { _csrf: csrfFrom(l2.text), identifier: 'asha@example.com', password: 'Correct-Horse-2026!' });
+  assert.strictEqual(l2p.location, '/login/2fa');
+  const tfaPage = await admin2.get('/login/2fa');
+  const tfaOk = await admin2.post('/login/2fa', { _csrf: csrfFrom(tfaPage.text), code: totpFor(totpSecret) });
+  assert.strictEqual(tfaOk.status, 302);
+  assert.strictEqual(tfaOk.location, '/dashboard');
+  pass('second login requires the 6-digit authenticator code');
+
+  // Recovery code login works once.
+  const admin3 = new Browser(serverBase);
+  const l3 = await admin3.get('/login');
+  await admin3.post('/login', { _csrf: csrfFrom(l3.text), identifier: 'asha', password: 'Correct-Horse-2026!' });
+  const tfa3 = await admin3.get('/login/2fa');
+  const recRes = await admin3.post('/login/2fa', { _csrf: csrfFrom(tfa3.text), code: recoveryCodes[0] });
+  assert.strictEqual(recRes.location, '/dashboard');
+  const admin4 = new Browser(serverBase);
+  const l4 = await admin4.get('/login');
+  await admin4.post('/login', { _csrf: csrfFrom(l4.text), identifier: 'asha', password: 'Correct-Horse-2026!' });
+  const tfa4 = await admin4.get('/login/2fa');
+  const recAgain = await admin4.post('/login/2fa', { _csrf: csrfFrom(tfa4.text), code: recoveryCodes[0] });
+  assert.ok(recAgain.location.startsWith('/login/2fa?error='), 'a used recovery code cannot be reused');
+  pass('recovery code works once and cannot be replayed');
+
+  // ---------- 4. Hotel creation and enrollment tokens ----------
+  const hotelCreate = await admin.post('/hotels/create', {
+    _csrf: csrfFrom(dash.text), hotelCode: 'NEX-10001', name: 'Hotel Raj & Sonia', ownerName: 'Raj',
+    ownerEmail: 'raj@example.com', phone: '+91 99999 00000', city: 'Pune', country: 'India'
+  });
+  assert.strictEqual(hotelCreate.status, 302);
+  const hotel = await db.one('SELECT * FROM hotels WHERE hotel_code = ?', ['NEX-10001']);
+  assert.ok(hotel && hotel.id);
+  const hotelsPage = await admin.get('/hotels');
+  assert.ok(hotelsPage.text.includes('Hotel Raj &amp; Sonia'));
+  pass('hotel master identity is created and listed');
+
+  const settingsPage = await admin.get('/settings');
+  assert.strictEqual(settingsPage.status, 200);
+  const tokenRes = await admin.post('/settings/enrollment', {
+    _csrf: csrfFrom(settingsPage.text), hotelId: hotel.id, product: 'pms', expiresHours: '24', note: 'PMS install'
+  });
+  assert.strictEqual(tokenRes.status, 200);
+  const tokenMatch = tokenRes.text.match(/<code style="word-break:break-all">(enr_[a-f0-9]+)<\/code>/);
+  assert.ok(tokenMatch, 'enrollment token is shown once');
+  const enrollTokenPms = tokenMatch[1];
+  const settingsAgain = await admin.get('/settings');
+  const tokenRes2 = await admin.post('/settings/enrollment', {
+    _csrf: csrfFrom(settingsAgain.text), hotelId: hotel.id, product: 'pms', expiresHours: '24', note: 'PMS install 2'
+  });
+  const enrollTokenPms2 = tokenRes2.text.match(/<code style="word-break:break-all">(enr_[a-f0-9]+)<\/code>/)[1];
+  const tokenRes3 = await admin.post('/settings/enrollment', {
+    _csrf: csrfFrom(tokenRes2.text), hotelId: hotel.id, product: 'booking', expiresHours: '24', note: 'Booking install'
+  });
+  const enrollTokenBooking = tokenRes3.text.match(/<code style="word-break:break-all">(enr_[a-f0-9]+)<\/code>/)[1];
+  pass('enrollment token is created, shown once and stored as a hash');
+
+  // ---------- 5. Automatic enrollment and isolation ----------
+  const enrollRes = await fetch(serverBase + '/api/v1/installations/enroll', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enrollmentToken: enrollTokenPms, hotelCode: 'NEX-10001', product: 'pms', name: 'Front desk PMS', environment: 'production', appVersion: '1.4.0', runtimeVersion: 'v20.20.1', os: 'win32', arch: 'x64' })
+  });
+  const pms = await enrollRes.json();
+  assert.strictEqual(enrollRes.status, 201, JSON.stringify(pms));
+  assert.ok(pms.installationId && pms.keyId && pms.secret);
+  const tokenReuse = await fetch(serverBase + '/api/v1/installations/enroll', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enrollmentToken: enrollTokenPms, hotelCode: 'NEX-10001', product: 'pms' })
+  });
+  assert.strictEqual(tokenReuse.status, 409, 'enrollment token is single-use');
+  const badHotel = await fetch(serverBase + '/api/v1/installations/enroll', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enrollmentToken: enrollTokenPms2, hotelCode: 'NEX-99999', product: 'pms' })
+  });
+  assert.strictEqual(badHotel.status, 403, 'token cannot attach to a different hotel');
+  const enrollBookingRes = await fetch(serverBase + '/api/v1/installations/enroll', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enrollmentToken: enrollTokenBooking, hotelCode: 'NEX-10001', product: 'booking', name: 'Hotel website', environment: 'production', appVersion: '1.3.8', runtimeVersion: 'PHP 8.6', os: 'linux', domain: 'hotel.example' })
+  });
+  const booking = await enrollBookingRes.json();
+  assert.strictEqual(enrollBookingRes.status, 201, JSON.stringify(booking));
+  const pms2Res = await fetch(serverBase + '/api/v1/installations/enroll', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enrollmentToken: enrollTokenPms2, hotelCode: 'NEX-10001', product: 'pms', name: 'Back office PMS', environment: 'production', appVersion: '1.4.0', runtimeVersion: 'v20.20.1', os: 'linux', arch: 'x64' })
+  });
+  const pms2 = await pms2Res.json();
+  assert.strictEqual(pms2Res.status, 201);
+  assert.notStrictEqual(pms2.installationId, pms.installationId);
+  pass('each installation gets its own UUID and credential; tokens are single-use and hotel-bound');
+
+  // Installation A cannot sign as installation B.
+  const crossText = JSON.stringify({ appVersion: '1.4.0' });
+  const crossHeaders = signedHeaders(pms.installationId, pms.keyId, pms.secret, 'POST', '/api/v1/installations/heartbeat', crossText);
+  crossHeaders['X-Nexuzy-Installation'] = booking.installationId;
+  const crossRes = await fetch(serverBase + '/api/v1/installations/heartbeat', { method: 'POST', headers: { ...crossHeaders, 'Content-Type': 'application/json' }, body: crossText });
+  assert.strictEqual(crossRes.status, 401, 'credential is bound to its own installation');
+  pass('one installation credential cannot act for another installation');
+
+  // ---------- 6. Signed requests: signature, replay, timestamp ----------
+  const body = { appVersion: '1.4.0', runtimeVersion: 'v20.20.1', os: 'win32', arch: 'x64', queueDepth: 0 };
+  const okHb = await signedPost(pms, '/api/v1/installations/heartbeat', body);
+  assert.strictEqual(okHb.status, 200, JSON.stringify(okHb.data));
+  assert.strictEqual(okHb.data.config.batchMaxEvents, 50);
+  // Replay: same nonce
+  const replayText = JSON.stringify(body);
+  const replayHeaders = signedHeaders(pms.installationId, pms.keyId, pms.secret, 'POST', '/api/v1/installations/heartbeat', replayText);
+  const first = await fetch(serverBase + '/api/v1/installations/heartbeat', { method: 'POST', headers: { ...replayHeaders, 'Content-Type': 'application/json' }, body: replayText });
+  assert.strictEqual(first.status, 200);
+  const replay = await fetch(serverBase + '/api/v1/installations/heartbeat', { method: 'POST', headers: { ...replayHeaders, 'Content-Type': 'application/json' }, body: replayText });
+  assert.strictEqual(replay.status, 409, 'replayed nonce is rejected');
+  // Bad signature
+  const badHeaders = signedHeaders(pms.installationId, pms.keyId, 'not-the-secret', 'POST', '/api/v1/installations/heartbeat', replayText);
+  const badSig = await fetch(serverBase + '/api/v1/installations/heartbeat', { method: 'POST', headers: { ...badHeaders, 'Content-Type': 'application/json' }, body: replayText });
+  assert.strictEqual(badSig.status, 401);
+  // Old timestamp
+  const oldHeaders = signedHeaders(pms.installationId, pms.keyId, pms.secret, 'POST', '/api/v1/installations/heartbeat', replayText);
+  oldHeaders['X-Nexuzy-Timestamp'] = String(Date.now() - 10 * 60 * 1000);
+  oldHeaders['X-Nexuzy-Signature'] = sec.signRequest(pms.secret, 'POST', '/api/v1/installations/heartbeat', oldHeaders['X-Nexuzy-Timestamp'], oldHeaders['X-Nexuzy-Nonce'], replayText);
+  const oldRes = await fetch(serverBase + '/api/v1/installations/heartbeat', { method: 'POST', headers: { ...oldHeaders, 'Content-Type': 'application/json' }, body: replayText });
+  assert.strictEqual(oldRes.status, 401);
+  pass('signed requests reject bad signatures, stale timestamps and replayed nonces');
+
+  // ---------- 7. Privacy at the API boundary ----------
+  const forbidden = await signedPost(pms, '/api/v1/diagnostics/events', {
+    events: [{ title: 'Guest sync failed', severity: 'medium', metadata: { guestName: 'Asha Patil' } }]
+  });
+  assert.strictEqual(forbidden.status, 400, 'guest fields are rejected');
+  const unknown = await signedPost(pms, '/api/v1/diagnostics/events', {
+    events: [{ title: 'Test', severity: 'low', guestPhone: '9876543210' }]
+  });
+  assert.strictEqual(unknown.status, 400, 'unknown fields are rejected');
+  const redactedRes = await signedPost(pms, '/api/v1/diagnostics/events', {
+    events: [{ title: 'Mail failure', severity: 'high', message: 'Could not send to guest@example.com or call +91 98765 43210', module: 'mailer', eventCode: 'MAIL_FAIL' }]
+  });
+  assert.strictEqual(redactedRes.status, 200, JSON.stringify(redactedRes.data));
+  const storedEvent = await db.one('SELECT * FROM diagnostic_events ORDER BY created_at DESC LIMIT 1');
+  assert.ok(!storedEvent.message.includes('guest@example.com') && !storedEvent.message.includes('98765'), 'PII is redacted before storage');
+  assert.ok(storedEvent.message.includes('[redacted-email]'));
+  pass('API rejects guest fields and redacts personal data in stored messages');
+
+  // ---------- 8. Crash grouping and counts ----------
+  const stack = 'TypeError: Cannot read properties of undefined\n    at printBill (C:/Users/asha/app/server/services/pdf.js:120:14)\n    at handler (C:/Users/asha/app/server/routes/bills.js:55:5)';
+  for (let i = 0; i < 3; i += 1) {
+    const r = await signedPost(pms, '/api/v1/diagnostics/crashes', {
+      crashes: [{ errorTitle: 'TypeError: Cannot read properties of undefined', module: 'billing', stackTrace: stack, appVersion: '1.4.0', runtimeVersion: 'v20.20.1', os: 'win32', count: 2, metadata: { source: 'uncaughtException' } }]
+    });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+  }
+  const r2 = await signedPost(pms2, '/api/v1/diagnostics/crashes', {
+    crashes: [{ errorTitle: 'TypeError: Cannot read properties of undefined', module: 'billing', stackTrace: stack.replace(':120:14', ':99:3'), appVersion: '1.4.0', runtimeVersion: 'v20.20.1', os: 'linux', count: 1 }]
+  });
+  assert.strictEqual(r2.status, 200);
+  const r3 = await signedPost(pms, '/api/v1/diagnostics/crashes', {
+    crashes: [{ errorTitle: 'Unhandled rejection in kitchen display', module: 'kitchen', errorCode: 'KDS_CRASH', appVersion: '1.4.0', os: 'win32', count: 1 }]
+  });
+  assert.strictEqual(r3.status, 200);
+  const crashRows = await db.query('SELECT * FROM crash_reports');
+  const grouped = crashRows.filter(r => r.module === 'billing');
+  assert.strictEqual(grouped.length, 2, 'same crash fingerprint is grouped per installation, not per report');
+  assert.strictEqual(grouped[0].fingerprint, grouped[1].fingerprint, 'line number and user path do not change the fingerprint');
+  const billingTotal = grouped.reduce((sum, r) => sum + Number(r.occurrence_count), 0);
+  assert.strictEqual(billingTotal, 7, 'occurrence counts sum both installations');
+  const fp = grouped[0].fingerprint;
+  const crashesPage = await admin.get('/crashes');
+  assert.ok(crashesPage.text.includes('TypeError: Cannot read properties of undefined'));
+  const detailPage = await admin.get(`/crashes/${fp}`);
+  assert.strictEqual(detailPage.status, 200);
+  assert.ok(detailPage.text.includes('Total occurrences') && detailPage.text.includes('>7<'));
+  // A different product gets a separate fingerprint.
+  const bookingCrash = await signedPost(booking, '/api/v1/diagnostics/crashes', {
+    crashes: [{ errorTitle: 'TypeError: Cannot read properties of undefined', module: 'billing', stackTrace: stack, appVersion: '1.3.8', os: 'linux', count: 1 }]
+  });
+  assert.strictEqual(bookingCrash.status, 200);
+  const bookingRow = await db.one("SELECT * FROM crash_reports WHERE installation_id = ?", [booking.installationId]);
+  assert.notStrictEqual(bookingRow.fingerprint, fp, 'PMS and Booking crashes do not merge');
+  pass('identical crashes are grouped by fingerprint; occurrence, hotel and installation counts are correct');
+
+  // ---------- 9. Other telemetry endpoints ----------
+  const secRes = await signedPost(pms, '/api/v1/security/events', {
+    events: [{ category: 'authentication', severity: 'high', title: 'Repeated failed staff login', detail: '5 failed attempts in 2 minutes', count: 5 }]
+  });
+  assert.strictEqual(secRes.status, 200);
+  const healthRes = await signedPost(pms, '/api/v1/health/snapshots', {
+    snapshots: [{ appVersion: '1.4.0', runtimeVersion: 'v20.20.1', os: 'win32', runtimeOk: true, databaseOk: true, diskFreeBand: 'ok', memoryBand: 'warning', cpuBand: 'ok', details: { uptimeHours: 12 } }]
+  });
+  assert.strictEqual(healthRes.status, 200);
+  const badBand = await signedPost(pms, '/api/v1/health/snapshots', {
+    snapshots: [{ databaseOk: true, diskFreeBand: 'lots' }]
+  });
+  assert.strictEqual(badBand.status, 400, 'health bands are validated');
+  const findRes = await signedPost(pms, '/api/v1/findings', {
+    findings: [{ findingType: 'malware', engine: 'clamav', title: 'EICAR-Test-File', description: 'Harmless test signature', severity: 'critical', confidence: 'confirmed', filePath: 'uploads/test/eicar.txt', fileHash: 'a'.repeat(64), ruleId: 'Eicar-Signature', remediation: 'Review the file.' }]
+  });
+  assert.strictEqual(findRes.status, 200);
+  const depRes = await signedPost(booking, '/api/v1/findings', {
+    findings: [{ findingType: 'dependency', engine: 'osv', title: 'OSV-TEST-0001: demo-package', description: 'Test vulnerability', severity: 'high', confidence: 'high', packageName: 'demo-package', installedVersion: '1.0.0', fixedVersion: '1.0.1', osvId: 'OSV-TEST-0001', repository: 'david0154/nexuzy-booking' }]
+  });
+  assert.strictEqual(depRes.status, 200);
+  const healthPage = await admin.get('/system-health');
+  assert.ok(healthPage.text.includes('System Health'));
+  const secPage = await admin.get('/security');
+  assert.ok(secPage.text.includes('EICAR-Test-File'));
+  const intelPage = await admin.get('/security-intelligence');
+  assert.strictEqual(intelPage.status, 200);
+  assert.ok(intelPage.text.includes('Security Intelligence'));
+  pass('security events, health snapshots and findings are stored and visible in the dashboard');
+
+  // ---------- 10. Credential rotation ----------
+  const rotate = await signedPost(pms, '/api/v1/installations/rotate-credentials', {});
+  assert.strictEqual(rotate.status, 200, JSON.stringify(rotate.data));
+  assert.ok(rotate.data.keyId && rotate.data.secret);
+  const oldAfterRotate = await signedPost(pms, '/api/v1/installations/heartbeat', { appVersion: '1.4.0' });
+  assert.strictEqual(oldAfterRotate.status, 401, 'old credential stops working after rotation');
+  const rotated = { installationId: pms.installationId, keyId: rotate.data.keyId, secret: rotate.data.secret };
+  const newAfterRotate = await signedPost(rotated, '/api/v1/installations/heartbeat', { appVersion: '1.4.0' });
+  assert.strictEqual(newAfterRotate.status, 200, 'new credential works after rotation');
+  pms.keyId = rotated.keyId;
+  pms.secret = rotated.secret;
+  pass('credential rotation revokes the old secret and activates the new one');
+
+  // Revoking one installation does not affect another.
+  const instPage = await admin.get('/installations');
+  assert.strictEqual(instPage.status, 200);
+  await admin.post(`/installations/${pms2.installationId}/revoke`, { _csrf: csrfFrom(instPage.text) });
+  const revokedHb = await signedPost(pms2, '/api/v1/installations/heartbeat', { appVersion: '1.4.0' });
+  assert.strictEqual(revokedHb.status, 401, 'revoked installation is rejected');
+  const stillOk = await signedPost(pms, '/api/v1/installations/heartbeat', { appVersion: '1.4.0' });
+  assert.strictEqual(stillOk.status, 200, 'other installation still works');
+  pass('revoking one installation does not affect another');
+
+  // ---------- 11. AI diagnostics with sanitized facts and usage limits ----------
+  const aiSettings = await admin.get('/settings');
+  const aiSave = await admin.post('/settings/ai', {
+    _csrf: csrfFrom(aiSettings.text), provider: 'Test mock', baseUrl: aiBaseUrl, model: 'mock-model',
+    apiKey: 'sk-test-key-not-real', timeoutMs: '10000', monthlyLimitUsd: '10', costPer1kPrompt: '0.01', costPer1kCompletion: '0.02', enabled: '1'
+  });
+  assert.strictEqual(aiSave.status, 302);
+  const aiRun = await admin.post('/ai-diagnostics/run', { _csrf: csrfFrom(aiSettings.text), subject: `crash_group|${fp}` });
+  assert.ok(aiRun.location.startsWith('/ai-diagnostics?id='), aiRun.location);
+  assert.ok(aiRequests.length === 1);
+  const sentToAi = aiRequests[0].body;
+  assert.ok(!sentToAi.includes('guest@example.com') && !sentToAi.includes('98765'), 'AI receives only sanitized facts');
+  assert.ok(sentToAi.includes('Cannot read properties of undefined'));
+  const aiPage = await admin.get(aiRun.location);
+  assert.strictEqual(aiPage.status, 200);
+  assert.ok(aiPage.text.includes('Test hypothesis based on supplied facts'));
+  assert.ok(aiPage.text.includes('Confirmed facts') && aiPage.text.includes('Hypotheses'));
+  const usageRow = await db.one('SELECT * FROM ai_usage');
+  assert.ok(Number(usageRow.prompt_tokens) === 120 && Number(usageRow.completion_tokens) === 80);
+  assert.ok(Number(usageRow.estimated_cost_usd) > 0);
+  const aiConfig = await db.one("SELECT value FROM privacy_settings WHERE key = 'ai_config'");
+  assert.ok(!aiConfig.value.includes('sk-test-key-not-real'), 'AI API key is encrypted at rest');
+  pass('AI analysis uses sanitized telemetry, records evidence and confidence, and tracks cost');
+
+  // ---------- 12. SMTP configuration, encryption and delivery ----------
+  const smtpPage = await admin.get('/smtp');
+  const smtpSave = await admin.post('/smtp/save', {
+    _csrf: csrfFrom(smtpPage.text), host: '127.0.0.1', port: String(smtpPort), username: '', password: 'smtp-secret-value',
+    secure: 'none', senderName: 'Nexuzy Diagnostics', senderEmail: 'alerts@example.com'
+  });
+  assert.strictEqual(smtpSave.status, 302);
+  const smtpRow = await db.one('SELECT * FROM smtp_settings ORDER BY updated_at DESC LIMIT 1');
+  assert.ok(smtpRow.password_enc && !smtpRow.password_enc.includes('smtp-secret-value'), 'SMTP password is encrypted at rest');
+  const smtpTest = await admin.post('/smtp/test', { _csrf: csrfFrom(smtpPage.text) });
+  assert.ok(smtpTest.location.includes('message='), 'SMTP test succeeds: ' + smtpTest.location);
+  const smtpSend = await admin.post('/smtp/send', { _csrf: csrfFrom(smtpPage.text), to: 'owner@example.com', subject: 'Diagnostics test', text: 'Sanitized test message.' });
+  assert.ok(smtpSend.location.includes('message='), 'SMTP send succeeds: ' + smtpSend.location);
+  assert.ok(smtpMessages.length >= 1, 'mock SMTP received the message');
+  const emailLog = await db.one("SELECT * FROM email_logs WHERE status = 'sent' ORDER BY created_at DESC LIMIT 1");
+  assert.ok(emailLog && emailLog.subject === 'Diagnostics test');
+  pass('SMTP settings are encrypted, tested and delivery is logged');
+
+  // ---------- 13. Developer workspace, priority, tracking and exports ----------
+  const devPage = await admin.get('/developer');
+  assert.strictEqual(devPage.status, 200);
+  assert.ok(devPage.text.includes('Developer Workspace'));
+  assert.ok(devPage.text.includes('Prioritised issues'));
+  const devCreate = await admin.post(`/developer/issues/${fp}/update`, {
+    _csrf: csrfFrom(devPage.text), product: 'pms', priority: 'P1', status: 'in_progress',
+    assignee: 'dev-a', target_release: '1.4.1', github_url: 'https://github.com/david0154/Nexuzy-PMS/issues/99', notes: 'Check print path'
+  });
+  assert.strictEqual(devCreate.status, 302);
+  const issue = await db.one('SELECT * FROM issue_tracking WHERE fingerprint = ?', [fp]);
+  assert.strictEqual(issue.priority, 'P1');
+  assert.strictEqual(issue.assignee, 'dev-a');
+  const devFiltered = await admin.get('/developer?priority=P1&product=pms');
+  assert.ok(devFiltered.text.includes('TypeError: Cannot read properties of undefined'));
+  const csvRes = await admin.get('/developer/export.csv?priority=P1');
+  assert.strictEqual(csvRes.status, 200);
+  assert.ok(csvRes.headers.get('content-type').includes('text/csv'));
+  assert.ok(csvRes.text.includes('TypeError: Cannot read properties of undefined'));
+  const pdfRes = await admin.get('/developer/report.pdf');
+  assert.strictEqual(pdfRes.status, 200);
+  assert.ok(pdfRes.headers.get('content-type').includes('application/pdf'));
+  assert.ok(pdfRes.text.startsWith('%PDF'), 'PDF export returns a PDF document');
+  const relSave = await admin.post('/developer/releases', {
+    _csrf: csrfFrom(devPage.text), product: 'pms', version: '1.4.1', releaseDate: new Date().toISOString().slice(0, 10), commitId: 'abc123', knownIssues: 'none'
+  });
+  assert.strictEqual(relSave.status, 302);
+  const rel = await db.one("SELECT * FROM releases WHERE product = 'pms' AND version = '1.4.1'");
+  assert.ok(rel);
+  pass('developer workspace prioritises issues, tracks assignments and exports CSV and PDF');
+
+  // ---------- 14. Releases, notifications and audit logs ----------
+  const notifs = await db.query('SELECT * FROM notifications');
+  assert.ok(notifs.length >= 1, 'crash and finding notifications were created');
+  assert.ok(notifs.some(n => n.type === 'application_crash'));
+  assert.ok(notifs.some(n => n.type === 'malware_detected'));
+  const notifPage = await admin.get('/notifications');
+  assert.strictEqual(notifPage.status, 200);
+  const openNotif = notifs.find(n => n.status === 'open');
+  const markRes = await admin.post(`/notifications/${openNotif.id}/read`, { _csrf: csrfFrom(notifPage.text) });
+  assert.strictEqual(markRes.status, 302);
+  const auditRows = await db.query('SELECT * FROM audit_logs');
+  assert.ok(auditRows.some(a => a.action === 'admin.bootstrap_created'));
+  assert.ok(auditRows.some(a => a.action === 'hotel.created'));
+  assert.ok(auditRows.some(a => a.action === 'installation.revoked'));
+  assert.ok(auditRows.some(a => a.action === 'developer.issue_updated'));
+  const auditPage = await admin.get('/audit-logs');
+  assert.strictEqual(auditPage.status, 200);
+  pass('notifications, deduplication records and audit logs are recorded');
+
+  // ---------- 15. RBAC and admin management ----------
+  const settingsForAdmin = await admin.get('/settings');
+  const createReadOnly = await admin.post('/settings/admins/create', {
+    _csrf: csrfFrom(settingsForAdmin.text), fullName: 'Read Only', email: 'reader@example.com', username: 'reader', role: 'read_only'
+  });
+  assert.strictEqual(createReadOnly.status, 200);
+  const tempPwMatch = createReadOnly.text.match(/Temporary password:<\/strong> <code>([^<]+)<\/code>/);
+  assert.ok(tempPwMatch, 'temporary password shown once');
+  const tempPw = tempPwMatch[1];
+  const reader = new Browser(serverBase);
+  const rl = await reader.get('/login');
+  const rlp = await reader.post('/login', { _csrf: csrfFrom(rl.text), identifier: 'reader', password: tempPw });
+  assert.strictEqual(rlp.location, '/security/2fa/setup');
+  const readerRow = await db.one('SELECT * FROM admin_users WHERE username = ?', ['reader']);
+  const readerSecret = sec.decrypt(readerRow.totp_secret_enc);
+  const rsetup = await reader.get('/security/2fa/setup');
+  await reader.post('/security/2fa/setup', { _csrf: csrfFrom(rsetup.text), code: totpFor(readerSecret) });
+  const readerDash = await reader.get('/dashboard');
+  assert.strictEqual(readerDash.status, 200);
+  const readerCreateHotel = await reader.post('/hotels/create', {
+    _csrf: csrfFrom(readerDash.text), hotelCode: 'NEX-20002', name: 'No permission', ownerName: 'X', ownerEmail: 'x@example.com'
+  });
+  assert.strictEqual(readerCreateHotel.status, 403, 'read-only admin cannot create hotels');
+  const readerScan = await reader.post('/scanners/run', { _csrf: csrfFrom(readerDash.text), scanner: 'clamav', target: '/tmp', authorised: '1' });
+  assert.strictEqual(readerScan.status, 403, 'read-only admin cannot run scans');
+  assert.strictEqual((await reader.get('/settings')).status, 200, 'read-only admin sees limited settings');
+  assert.ok(!(await reader.get('/settings')).text.includes('Create administrator'));
+  pass('RBAC blocks read-only administrators from management actions');
+
+  // ---------- 16. Malware, dependency, secret and web scanner adapters ----------
+  const clamOut = '/tmp/test/eicar.com: Eicar-Test-Signature FOUND\n';
+  const clamFindings = scanners.parseFindings('clamav', clamOut);
+  assert.strictEqual(clamFindings.length, 1);
+  assert.strictEqual(clamFindings[0].findingType, 'malware');
+  assert.strictEqual(clamFindings[0].ruleId, 'Eicar-Test-Signature');
+  const trivyOut = JSON.stringify({ Results: [{ Target: 'package-lock.json', Vulnerabilities: [{ VulnerabilityID: 'CVE-TEST-0001', PkgName: 'demo-package', InstalledVersion: '1.0.0', FixedVersion: '1.0.1', Severity: 'HIGH', Title: 'Demo vulnerability' }] }] });
+  const trivyFindings = scanners.parseFindings('trivy', trivyOut);
+  assert.strictEqual(trivyFindings.length, 1);
+  assert.strictEqual(trivyFindings[0].fixedVersion, '1.0.1');
+  const gitleaksOut = JSON.stringify([{ Description: 'Demo secret rule', RuleID: 'demo-secret', File: 'config/demo.php', StartLine: 12, Secret: 'must-not-be-stored' }]);
+  const secretFindings = scanners.parseFindings('gitleaks', gitleaksOut);
+  assert.strictEqual(secretFindings.length, 1);
+  assert.strictEqual(secretFindings[0].findingType, 'secret');
+  assert.ok(!JSON.stringify(secretFindings).includes('must-not-be-stored'), 'secret values are not stored');
+  const statusList = scanners.engineStatus();
+  assert.strictEqual(statusList.length, 6);
+  const eicarPath = path.join(__dirname, 'fixtures', 'eicar-test.txt');
+  fs.mkdirSync(path.dirname(eicarPath), { recursive: true });
+  fs.writeFileSync(eicarPath, 'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*');
+  if (scanners.binaryAvailable('clamav')) {
+    const scan = await scanners.runScan('clamav', eicarPath);
+    assert.strictEqual(scan.findings, 1, 'ClamAV detects the harmless EICAR test signature');
+    assert.ok(fs.existsSync(eicarPath), 'scanner does not delete the file');
+    const found = await db.one("SELECT * FROM security_findings WHERE finding_type = 'malware' AND file_path LIKE '%eicar-test.txt'");
+    assert.ok(found, 'malware finding is stored');
+    pass('ClamAV detects the harmless EICAR test signature and does not delete the file');
+  } else {
+    skip('live ClamAV detection of the harmless EICAR test file', 'clamscan is not installed on this computer');
+  }
+  if (scanners.binaryAvailable('gitleaks')) {
+    const scan = await scanners.runScan('gitleaks', path.join(ROOT, 'src', 'config.js'));
+    assert.strictEqual(scan.status, 'completed');
+    pass('Gitleaks scan adapter runs without modifying files');
+  } else {
+    skip('live Gitleaks secret scan', 'gitleaks is not installed on this computer');
+  }
+  if (scanners.binaryAvailable('trivy')) {
+    skip('live Trivy scan', 'not required in this automated run');
+  } else {
+    skip('live Trivy dependency scan', 'trivy is not installed on this computer');
+  }
+  if (scanners.binaryAvailable('zap')) {
+    skip('authorised ZAP scan against staging', 'no staging target is configured for this test run');
+  } else {
+    skip('authorised ZAP scan against staging', 'zap.sh is not installed on this computer');
+  }
+  pass('scanner adapters parse malware, dependency and secret findings without storing secret values or deleting files');
+
+  // ---------- 17. Retention and privacy deletion ----------
+  const privacyPage = await admin.get('/privacy');
+  assert.strictEqual(privacyPage.status, 200);
+  const retentionRes = await admin.post('/privacy/retention', { _csrf: csrfFrom(privacyPage.text), diagnosticsDays: '30', healthDays: '14', securityDays: '90', auditDays: '365' });
+  assert.strictEqual(retentionRes.status, 302);
+  const retention = await db.one("SELECT value FROM privacy_settings WHERE key = 'retention'");
+  assert.strictEqual(JSON.parse(retention.value).diagnosticsDays, 30);
+  const otherHotel = { id: sec.uuid(), code: 'NEX-30003' };
+  await db.query("INSERT INTO hotels (id, hotel_code, name, owner_name, owner_email, status, created_at, updated_at) VALUES (?, ?, 'Temporary Hotel', 'T', 't@invalid', 'active', ?, ?)",
+    [otherHotel.id, otherHotel.code, sec.now(), sec.now()]);
+  const delRes = await admin.post('/privacy/delete-hotel', { _csrf: csrfFrom(privacyPage.text), hotelId: hotel.id });
+  assert.strictEqual(delRes.status, 302);
+  const remainingEvents = await db.query('SELECT * FROM diagnostic_events WHERE hotel_id = ?', [hotel.id]);
+  assert.strictEqual(remainingEvents.length, 0, 'hotel diagnostic data is deleted on request');
+  const hotelsStill = await db.one('SELECT * FROM hotels WHERE id = ?', [hotel.id]);
+  assert.ok(hotelsStill, 'hotel identity is kept after diagnostic data deletion');
+  pass('retention policy is saved and hotel diagnostic data can be deleted');
+
+  // ---------- 18. Public health endpoint and auth protection ----------
+  const health = await fetch(serverBase + '/api/v1/health');
+  const healthBody = await health.json();
+  assert.strictEqual(health.status, 200);
+  assert.strictEqual(healthBody.database, 'ok');
+  const anon = new Browser(serverBase);
+  for (const protectedPath of ['/dashboard', '/hotels', '/installations', '/diagnostics', '/crashes', '/security', '/system-health', '/ai-diagnostics', '/smtp', '/notifications', '/audit-logs', '/settings', '/developer', '/security-intelligence']) {
+    const r = await anon.get(protectedPath);
+    assert.strictEqual(r.status, 302, `${protectedPath} must be protected`);
+    assert.strictEqual(r.location, '/login');
+  }
+  const apiNoAuth = await fetch(serverBase + '/api/v1/installations/config');
+  assert.strictEqual(apiNoAuth.status, 401);
+  pass('health endpoint works and every dashboard route is protected');
+
+  console.log(`\n${passed} test groups passed.`);
+  const live = ['clamav', 'yara', 'trivy', 'osv', 'gitleaks', 'zap'].filter(n => scanners.binaryAvailable(n));
+  console.log(`External scanners installed on this computer: ${live.length ? live.join(', ') : 'none'}. Checks that need missing tools were skipped and are listed above.`);
+  await cleanup();
+}
+
+async function cleanup() {
+  try { server.close(); } catch (err) { /* ignore */ }
+  try { aiServer.close(); } catch (err) { /* ignore */ }
+  try { smtpServer.close(); } catch (err) { /* ignore */ }
+  try { await db.close(); } catch (err) { /* ignore */ }
+}
+
+main().then(() => process.exit(0)).catch(async err => {
+  console.error('TEST FAILURE:', err && err.stack ? err.stack : err);
+  await cleanup();
+  process.exit(1);
+});

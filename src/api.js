@@ -1,0 +1,572 @@
+const express = require('express');
+const crypto = require('crypto');
+const config = require('./config');
+const db = require('./db');
+const sec = require('./security');
+const san = require('./sanitize');
+const notifications = require('./services/notifications');
+
+const router = express.Router();
+
+// ---- small in-memory rate limiter (per key) ----
+const buckets = new Map();
+function rateLimit(key, limit, windowMs) {
+  const nowMs = Date.now();
+  let entry = buckets.get(key);
+  if (!entry || nowMs - entry.start > windowMs) {
+    entry = { start: nowMs, count: 0 };
+    buckets.set(key, entry);
+  }
+  entry.count += 1;
+  if (buckets.size > 20000) buckets.clear();
+  return entry.count <= limit;
+}
+
+function jsonError(res, status, error, code) {
+  return res.status(status).json({ ok: false, error, code: code || undefined });
+}
+
+function extractSignatureHeaders(req) {
+  return {
+    installationId: req.get('x-nexuzy-installation') || '',
+    keyId: req.get('x-nexuzy-key-id') || '',
+    timestamp: req.get('x-nexuzy-timestamp') || '',
+    nonce: req.get('x-nexuzy-nonce') || '',
+    signature: req.get('x-nexuzy-signature') || ''
+  };
+}
+
+function rawBody(req) {
+  if (Buffer.isBuffer(req.rawBody)) return req.rawBody.toString('utf8');
+  if (typeof req.rawBody === 'string') return req.rawBody;
+  return '';
+}
+
+// Authenticate a signed installation request.
+async function verifyInstallation(req, res, next) {
+  try {
+    const h = extractSignatureHeaders(req);
+    if (!h.installationId || !h.keyId || !h.timestamp || !h.nonce || !h.signature) {
+      return jsonError(res, 401, 'Missing installation signature headers.', 'AUTH_REQUIRED');
+    }
+    if (!/^[a-f0-9-]{36}$/i.test(h.installationId) || !/^[A-Za-z0-9_-]{8,80}$/.test(h.nonce)) {
+      return jsonError(res, 401, 'Invalid authentication headers.', 'AUTH_INVALID');
+    }
+    if (!rateLimit(`inst:${h.installationId}`, 300, 60000)) {
+      return jsonError(res, 429, 'Too many requests from this installation.', 'RATE_LIMITED');
+    }
+    const ts = Number(h.timestamp);
+    if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > 5 * 60 * 1000) {
+      return jsonError(res, 401, 'Request timestamp is outside the allowed window.', 'TIMESTAMP');
+    }
+    const cred = await db.one(
+      'SELECT * FROM installation_credentials WHERE key_id = ? AND installation_id = ?',
+      [h.keyId, h.installationId]
+    );
+    if (!cred || cred.status !== 'active' || !cred.secret_enc) {
+      return jsonError(res, 401, 'Installation credential is not active.', 'CREDENTIAL_INACTIVE');
+    }
+    const installation = await db.one('SELECT * FROM installations WHERE id = ?', [h.installationId]);
+    if (!installation || installation.credential_status !== 'active') {
+      return jsonError(res, 401, 'Installation is not active.', 'INSTALLATION_INACTIVE');
+    }
+    const secret = sec.decrypt(cred.secret_enc);
+    if (!secret) return jsonError(res, 401, 'Credential cannot be read.', 'CREDENTIAL_ERROR');
+    const bodyText = rawBody(req);
+    const canonicalPath = `${req.baseUrl || ''}${req.path}`;
+    const valid = sec.verifySignature(secret, req.method, canonicalPath, h.timestamp, h.nonce, bodyText, h.signature);
+    if (!valid) {
+      return jsonError(res, 401, 'Invalid request signature.', 'SIGNATURE');
+    }
+    // Replay protection: a nonce is accepted once per installation.
+    try {
+      await db.query('INSERT INTO used_nonces (id, installation_id, nonce, seen_at) VALUES (?, ?, ?, ?)',
+        [sec.uuid(), h.installationId, h.nonce, sec.now()]);
+    } catch (err) {
+      return jsonError(res, 409, 'Replayed request.', 'REPLAY');
+    }
+    req.installation = installation;
+    req.credential = cred;
+    req.rawBodyText = bodyText;
+    return next();
+  } catch (err) {
+    return next(err);
+  }
+}
+
+function validateBodySize(req, res, next) {
+  if (rawBody(req).length > 256 * 1024) {
+    return jsonError(res, 413, 'Payload is too large.', 'TOO_LARGE');
+  }
+  return next();
+}
+
+function isDuplicateError(err) {
+  return err && (err.code === '23505' || /unique|duplicate/i.test(String(err.message || '')));
+}
+
+router.use(express.json({ limit: '300kb', verify: (req, res, buf) => { req.rawBody = buf; } }));
+router.use(validateBodySize);
+// Convert body parser errors into the normal JSON error format.
+router.use((err, req, res, next) => {
+  if (err && (err.type === 'entity.too.large' || err.status === 413)) return jsonError(res, 413, 'Payload is too large.', 'TOO_LARGE');
+  if (err && err.type === 'entity.parse.failed') return jsonError(res, 400, 'Request body is not valid JSON.', 'BAD_JSON');
+  return next(err);
+});
+
+// ---- Enrollment ----
+router.post('/installations/enroll', (req, res, next) => {
+  if (!rateLimit(`enroll:${req.ip}`, 30, 60000)) return jsonError(res, 429, 'Too many enrollment attempts.', 'RATE_LIMITED');
+  return next();
+}, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const allowed = ['enrollmentToken', 'hotelCode', 'hotelName', 'product', 'name', 'environment', 'appVersion', 'runtimeVersion', 'os', 'arch', 'domain', 'installationUuid'];
+    san.rejectUnknownKeys(body, allowed, 'enrollment request');
+    const token = String(body.enrollmentToken || '').trim();
+    const product = String(body.product || '').toLowerCase();
+    if (!token) throw new san.ValidationError('enrollmentToken is required.');
+    if (!san.PRODUCTS.includes(product)) throw new san.ValidationError('product must be pms or booking.');
+    const tokenHash = sec.sha256Hex(token);
+    const record = await db.one('SELECT * FROM enrollment_tokens WHERE token_hash = ?', [tokenHash]);
+    const nowIso = sec.now();
+    if (!record) return jsonError(res, 401, 'Enrollment token is not valid.', 'ENROLL_INVALID');
+    if (record.used_at) return jsonError(res, 409, 'Enrollment token was already used.', 'ENROLL_USED');
+    if (record.expires_at < nowIso) return jsonError(res, 401, 'Enrollment token has expired.', 'ENROLL_EXPIRED');
+    if (record.product && record.product !== product) return jsonError(res, 403, 'Enrollment token is for another product.', 'ENROLL_PRODUCT');
+
+    let hotel = null;
+    if (record.hotel_id) {
+      hotel = await db.one('SELECT * FROM hotels WHERE id = ?', [record.hotel_id]);
+      if (!hotel) return jsonError(res, 403, 'Enrollment token has no valid hotel association.', 'ENROLL_HOTEL');
+      if (body.hotelCode && String(body.hotelCode) !== hotel.hotel_code) {
+        return jsonError(res, 403, 'Hotel code does not match the enrollment token.', 'ENROLL_HOTEL');
+      }
+    } else {
+      // Fresh hotel: the token authorises a new master hotel record.
+      const hotelCode = String(body.hotelCode || '').trim().toUpperCase();
+      const hotelName = san.str(body.hotelName, 200, 'hotelName', true);
+      if (!/^[A-Z0-9][A-Z0-9-]{2,31}$/.test(hotelCode)) throw new san.ValidationError('hotelCode is required and must look like NEX-10001.');
+      hotel = await db.one('SELECT * FROM hotels WHERE hotel_code = ?', [hotelCode]);
+      if (hotel && hotel.status !== 'active') return jsonError(res, 403, 'Hotel account is suspended.', 'HOTEL_SUSPENDED');
+      if (!hotel) {
+        hotel = {
+          id: sec.uuid(), hotel_code: hotelCode, name: hotelName,
+          owner_name: '-', owner_email: 'unknown@invalid', status: 'active'
+        };
+        await db.query(
+          'INSERT INTO hotels (id, hotel_code, name, owner_name, owner_email, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          [hotel.id, hotel.hotel_code, hotel.name, hotel.owner_name, hotel.owner_email, 'active', nowIso, nowIso]
+        );
+      }
+    }
+    if (hotel.status !== 'active') return jsonError(res, 403, 'Hotel account is suspended.', 'HOTEL_SUSPENDED');
+
+    let installationId = body.installationUuid ? String(body.installationUuid) : sec.uuid();
+    if (!/^[a-f0-9-]{36}$/i.test(installationId)) throw new san.ValidationError('installationUuid must be a UUID.');
+    const existing = await db.one('SELECT id FROM installations WHERE id = ?', [installationId]);
+    if (existing) return jsonError(res, 409, 'This installation UUID is already registered. Use a new installation UUID.', 'INSTALLATION_EXISTS');
+
+    const keyId = `ik_${sec.randomToken(8)}`;
+    const secret = sec.randomToken(32);
+    const installation = {
+      id: installationId,
+      hotel_id: hotel.id,
+      product,
+      name: san.str(body.name, 160, 'name') || `${product.toUpperCase()} installation`,
+      environment: san.str(body.environment, 40, 'environment') || 'production',
+      app_version: san.str(body.appVersion, 40, 'appVersion'),
+      runtime_version: san.str(body.runtimeVersion, 60, 'runtimeVersion'),
+      os: san.str(body.os, 80, 'os'),
+      arch: san.str(body.arch, 40, 'arch'),
+      domain: san.str(body.domain, 200, 'domain'),
+      status: 'active',
+      credential_status: 'active'
+    };
+    // Mark token used first with a conditional update so two requests cannot both use it.
+    const claim = await db.query(
+      'UPDATE enrollment_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL RETURNING id',
+      [nowIso, record.id]
+    );
+    if (!claim.length) return jsonError(res, 409, 'Enrollment token was already used.', 'ENROLL_USED');
+
+    await db.query(
+      `INSERT INTO installations (id, hotel_id, product, name, environment, app_version, runtime_version, os, arch, domain, status, credential_status, last_heartbeat_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [installation.id, installation.hotel_id, installation.product, installation.name, installation.environment,
+        installation.app_version, installation.runtime_version, installation.os, installation.arch, installation.domain,
+        'active', 'active', nowIso, nowIso, nowIso]
+    );
+    await db.query(
+      'INSERT INTO installation_credentials (id, installation_id, key_id, secret_enc, status, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      [sec.uuid(), installation.id, keyId, sec.encrypt(secret), 'active', nowIso]
+    );
+    await audit(null, 'installation.enrolled', 'installation', installation.id, {
+      product, hotelId: hotel.id, keyId, ip: req.ip
+    });
+    notifications.emit({
+      type: 'installation_registered', severity: 'info',
+      title: `New ${product.toUpperCase()} installation registered`,
+      body: `${hotel.name} (${hotel.hotel_code}) registered ${installation.name}.`,
+      hotelId: hotel.id, installationId: installation.id
+    }).catch(() => {});
+    return res.status(201).json({
+      ok: true,
+      hotelId: hotel.id,
+      hotelCode: hotel.hotel_code,
+      installationId: installation.id,
+      product,
+      keyId,
+      secret,
+      config: reportingConfig()
+    });
+  } catch (err) {
+    if (err instanceof san.ValidationError) return jsonError(res, err.status, err.message, 'VALIDATION');
+    console.error('enroll error', err.message);
+    return jsonError(res, 500, 'Enrollment failed.', 'SERVER');
+  }
+});
+
+function reportingConfig() {
+  return {
+    enabled: true,
+    heartbeatSeconds: 300,
+    healthSnapshotSeconds: 900,
+    batchMaxEvents: 50,
+    queueMaxEvents: 500,
+    queueMaxBytes: 2 * 1024 * 1024,
+    retryBaseSeconds: 30,
+    retryMaxSeconds: 3600,
+    localLogRetentionDays: 14,
+    telemetryVersion: 1
+  };
+}
+
+async function audit(actorId, action, targetType, targetId, details = {}) {
+  try {
+    await db.query(
+      'INSERT INTO audit_logs (id, actor_id, actor_email, action, target_type, target_id, details, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [sec.uuid(), actorId, actorId ? null : 'system', action, targetType, targetId, JSON.stringify(details), sec.now()]
+    );
+  } catch (err) { /* audit must not break the request */ }
+}
+
+// ---- Signed endpoints ----
+
+router.post('/diagnostics/events', verifyInstallation, async (req, res) => {
+  try {
+    const body = req.body || {};
+    san.rejectUnknownKeys(body, ['events'], 'request');
+    if (!Array.isArray(body.events) || body.events.length === 0) throw new san.ValidationError('events must be a non-empty array.');
+    if (body.events.length > 50) throw new san.ValidationError('Send at most 50 events per request.');
+    const inst = req.installation;
+    let accepted = 0, duplicates = 0;
+    for (const raw of body.events) {
+      const ev = san.sanitizeEvent(raw);
+      if (!ev.fingerprint) {
+        ev.fingerprint = san.computeFingerprint({
+          product: inst.product, eventCode: ev.errorCode, category: ev.category,
+          module: ev.module, title: ev.title, stackTrace: ev.stackTrace
+        });
+      }
+      const id = sec.uuid();
+      try {
+        await db.query(
+          `INSERT INTO diagnostic_events (id, hotel_id, installation_id, product, app_version, category, severity, event_code, title, message, module, fingerprint, stack_trace, metadata, occurrence_count, first_seen_at, last_seen_at, status, idempotency_key, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)`,
+          [id, inst.hotel_id, inst.id, inst.product, ev.appVersion, ev.category, ev.severity, ev.errorCode, ev.title,
+            ev.message, ev.module, ev.fingerprint, ev.stackTrace, JSON.stringify(ev.metadata), ev.count,
+            ev.occurredAt, ev.occurredAt, ev.idempotencyKey, sec.now()]
+        );
+        accepted += 1;
+        if (ev.severity === 'critical') {
+          notifications.emit({
+            type: 'critical_error', severity: 'critical',
+            title: `Critical error: ${ev.title}`.slice(0, 200),
+            body: `${inst.product.toUpperCase()} installation reported a critical error.`,
+            hotelId: inst.hotel_id, installationId: inst.id,
+            dedupeKey: `critical:${inst.id}:${ev.fingerprint}`
+          }).catch(() => {});
+        }
+      } catch (err) {
+        if (isDuplicateError(err)) { duplicates += 1; continue; }
+        throw err;
+      }
+    }
+    await db.query('UPDATE installations SET last_heartbeat_at = ?, updated_at = ? WHERE id = ?', [sec.now(), sec.now(), inst.id]);
+    return res.json({ ok: true, accepted, duplicates });
+  } catch (err) {
+    if (err instanceof san.ValidationError) return jsonError(res, err.status, err.message, 'VALIDATION');
+    console.error('events error', err.message);
+    return jsonError(res, 500, 'Could not store events.', 'SERVER');
+  }
+});
+
+router.post('/diagnostics/crashes', verifyInstallation, async (req, res) => {
+  try {
+    const body = req.body || {};
+    san.rejectUnknownKeys(body, ['crashes'], 'request');
+    if (!Array.isArray(body.crashes) || body.crashes.length === 0) throw new san.ValidationError('crashes must be a non-empty array.');
+    if (body.crashes.length > 50) throw new san.ValidationError('Send at most 50 crashes per request.');
+    const inst = req.installation;
+    let accepted = 0, duplicates = 0;
+    for (const raw of body.crashes) {
+      const cr = san.sanitizeCrash(raw);
+      if (!raw.fingerprint) {
+        cr.fingerprint = san.computeFingerprint({
+          product: inst.product, eventCode: cr.errorCode, category: 'crash', module: cr.module,
+          errorTitle: cr.errorTitle, stackTrace: cr.stackTrace
+        });
+      }
+      const nowIso = sec.now();
+      const existing = await db.one(
+        'SELECT * FROM crash_reports WHERE installation_id = ? AND fingerprint = ?',
+        [inst.id, cr.fingerprint]
+      );
+      if (existing) {
+        const last = existing.last_seen_at || '';
+        const occur = cr.occurredAt || nowIso;
+        await db.query(
+          `UPDATE crash_reports SET occurrence_count = occurrence_count + ?, first_seen_at = ?, last_seen_at = ?,
+             app_version = COALESCE(?, app_version), runtime_version = COALESCE(?, runtime_version),
+             os = COALESCE(?, os), stack_trace = COALESCE(?, stack_trace) WHERE id = ?`,
+          [cr.count, occur < existing.first_seen_at ? occur : existing.first_seen_at,
+            occur > last ? occur : last, cr.appVersion, cr.runtimeVersion, cr.os, cr.stackTrace, existing.id]
+        );
+        duplicates += 1;
+      } else {
+        try {
+          await db.query(
+            `INSERT INTO crash_reports (id, hotel_id, installation_id, product, app_version, runtime_version, os, module, error_title, error_code, fingerprint, stack_trace, metadata, occurrence_count, first_seen_at, last_seen_at, status, idempotency_key, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)`,
+            [sec.uuid(), inst.hotel_id, inst.id, inst.product, cr.appVersion, cr.runtimeVersion, cr.os, cr.module,
+              cr.errorTitle, cr.errorCode, cr.fingerprint, cr.stackTrace, JSON.stringify(cr.metadata), cr.count,
+              cr.occurredAt, cr.occurredAt, cr.idempotencyKey, nowIso]
+          );
+          accepted += 1;
+        } catch (err) {
+          if (isDuplicateError(err)) { duplicates += 1; continue; }
+          throw err;
+        }
+      }
+      notifications.emit({
+        type: 'application_crash', severity: cr.severity === 'critical' ? 'critical' : 'high',
+        title: `Crash: ${cr.errorTitle}`.slice(0, 200),
+        body: `A ${inst.product.toUpperCase()} installation reported a crash in ${cr.module || 'the application'}.`,
+        hotelId: inst.hotel_id, installationId: inst.id,
+        dedupeKey: `crash:${inst.id}:${cr.fingerprint}`
+      }).catch(() => {});
+    }
+    await db.query('UPDATE installations SET last_heartbeat_at = ?, updated_at = ? WHERE id = ?', [sec.now(), sec.now(), inst.id]);
+    return res.json({ ok: true, accepted, grouped: duplicates });
+  } catch (err) {
+    if (err instanceof san.ValidationError) return jsonError(res, err.status, err.message, 'VALIDATION');
+    console.error('crashes error', err.message);
+    return jsonError(res, 500, 'Could not store crashes.', 'SERVER');
+  }
+});
+
+router.post('/security/events', verifyInstallation, async (req, res) => {
+  try {
+    const body = req.body || {};
+    san.rejectUnknownKeys(body, ['events'], 'request');
+    if (!Array.isArray(body.events) || body.events.length === 0 || body.events.length > 50) {
+      throw new san.ValidationError('events must contain 1 to 50 security events.');
+    }
+    const inst = req.installation;
+    let accepted = 0, duplicates = 0;
+    for (const raw of body.events) {
+      const ev = san.sanitizeSecurityEvent(raw);
+      try {
+        await db.query(
+          `INSERT INTO security_events (id, hotel_id, installation_id, product, category, severity, title, detail, metadata, idempotency_key, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [sec.uuid(), inst.hotel_id, inst.id, inst.product, ev.category, ev.severity, ev.title, ev.detail,
+            JSON.stringify(ev.metadata), ev.idempotencyKey, sec.now()]
+        );
+        accepted += 1;
+        if (ev.severity === 'critical' || ev.severity === 'high') {
+          notifications.emit({
+            type: 'security_event', severity: ev.severity,
+            title: `Security event: ${ev.title}`.slice(0, 200),
+            body: `${inst.product.toUpperCase()} installation reported a ${ev.severity} security event (${ev.category}).`,
+            hotelId: inst.hotel_id, installationId: inst.id,
+            dedupeKey: `sec:${inst.id}:${ev.title}`
+          }).catch(() => {});
+        }
+      } catch (err) {
+        if (isDuplicateError(err)) { duplicates += 1; continue; }
+        throw err;
+      }
+    }
+    return res.json({ ok: true, accepted, duplicates });
+  } catch (err) {
+    if (err instanceof san.ValidationError) return jsonError(res, err.status, err.message, 'VALIDATION');
+    console.error('security events error', err.message);
+    return jsonError(res, 500, 'Could not store security events.', 'SERVER');
+  }
+});
+
+router.post('/health/snapshots', verifyInstallation, async (req, res) => {
+  try {
+    const body = req.body || {};
+    san.rejectUnknownKeys(body, ['snapshots'], 'request');
+    if (!Array.isArray(body.snapshots) || body.snapshots.length === 0 || body.snapshots.length > 20) {
+      throw new san.ValidationError('snapshots must contain 1 to 20 snapshots.');
+    }
+    const inst = req.installation;
+    for (const raw of body.snapshots) {
+      const h = san.sanitizeHealth(raw);
+      await db.query(
+        `INSERT INTO health_snapshots (id, hotel_id, installation_id, product, app_version, runtime_version, os, runtime_ok, database_ok, disk_band, memory_band, cpu_band, details, captured_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [sec.uuid(), inst.hotel_id, inst.id, inst.product, h.appVersion, h.runtimeVersion, h.os, h.runtimeOk,
+          h.databaseOk, h.diskFreeBand, h.memoryBand, h.cpuBand, JSON.stringify(h.details), h.capturedAt, sec.now()]
+      );
+      await db.query(
+        `UPDATE installations SET app_version = COALESCE(?, app_version), runtime_version = COALESCE(?, runtime_version),
+           os = COALESCE(?, os), arch = COALESCE(?, arch), last_heartbeat_at = ?, updated_at = ? WHERE id = ?`,
+        [h.appVersion, h.runtimeVersion, h.os, h.arch, sec.now(), sec.now(), inst.id]
+      );
+      if (h.databaseOk === 0) {
+        notifications.emit({
+          type: 'database_failure', severity: 'critical',
+          title: 'Database connectivity failure',
+          body: `${inst.product.toUpperCase()} installation reported a database connectivity failure.`,
+          hotelId: inst.hotel_id, installationId: inst.id,
+          dedupeKey: `db:${inst.id}`
+        }).catch(() => {});
+      }
+    }
+    return res.json({ ok: true, accepted: body.snapshots.length });
+  } catch (err) {
+    if (err instanceof san.ValidationError) return jsonError(res, err.status, err.message, 'VALIDATION');
+    console.error('health error', err.message);
+    return jsonError(res, 500, 'Could not store health snapshot.', 'SERVER');
+  }
+});
+
+router.post('/findings', verifyInstallation, async (req, res) => {
+  try {
+    const body = req.body || {};
+    san.rejectUnknownKeys(body, ['findings'], 'request');
+    if (!Array.isArray(body.findings) || body.findings.length === 0 || body.findings.length > 100) {
+      throw new san.ValidationError('findings must contain 1 to 100 findings.');
+    }
+    const inst = req.installation;
+    let accepted = 0;
+    for (const raw of body.findings) {
+      const f = san.sanitizeFinding(raw);
+      const nowIso = sec.now();
+      const existing = await db.one('SELECT * FROM security_findings WHERE fingerprint = ? AND installation_id = ?', [f.fingerprint, inst.id]);
+      if (existing) {
+        await db.query(
+          `UPDATE security_findings SET last_seen_at = ?, severity = ?, status = CASE WHEN status = 'resolved' THEN 'new' ELSE status END,
+             evidence = ?, remediation = COALESCE(?, remediation) WHERE id = ?`,
+          [nowIso, f.severity, JSON.stringify(f.evidence), f.remediation, existing.id]
+        );
+      } else {
+        await db.query(
+          `INSERT INTO security_findings (id, hotel_id, installation_id, product, finding_type, engine, title, description, severity, confidence, status, fingerprint, file_path, file_hash, rule_id, package_name, installed_version, fixed_version, cve, remediation, evidence, first_seen_at, last_seen_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [sec.uuid(), inst.hotel_id, inst.id, inst.product, f.findingType, f.engine, f.title, f.description,
+            f.severity, f.confidence, f.fingerprint, f.filePath, f.fileHash, f.ruleId, f.packageName,
+            f.installedVersion, f.fixedVersion, f.cve, f.remediation, JSON.stringify(f.evidence), nowIso, nowIso, nowIso]
+        );
+        accepted += 1;
+      }
+      if (f.findingType === 'dependency') {
+        const depFp = san.computeFingerprint({ product: f.repository || '', eventCode: f.osvId || f.packageName || '', category: 'dependency', module: f.file || '', title: f.title });
+        const dep = await db.one('SELECT id FROM dependency_findings WHERE fingerprint = ?', [depFp]);
+        if (dep) {
+          await db.query('UPDATE dependency_findings SET status = ?, updated_at = ? WHERE id = ?', [f.status, nowIso, dep.id]);
+        } else {
+          await db.query(
+            `INSERT INTO dependency_findings (id, hotel_id, installation_id, product, repository, branch, commit_id, file, line, package_name, installed_version, fixed_version, osv_id, severity, exploitability, recommended_fix, status, fingerprint, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [sec.uuid(), inst.hotel_id, inst.id, inst.product, f.repository || 'unknown', f.branch, f.commitId,
+              f.file, f.line, f.packageName, f.installedVersion, f.fixedVersion, f.osvId, f.severity,
+              f.exploitability, f.remediation, f.status, depFp, nowIso, nowIso]
+          );
+        }
+      }
+      if (f.severity === 'critical' || f.severity === 'high') {
+        notifications.emit({
+          type: f.findingType === 'malware' ? 'malware_detected' : 'security_finding',
+          severity: f.severity,
+          title: `${f.findingType === 'malware' ? 'Malware' : 'Security'} finding: ${f.title}`.slice(0, 200),
+          body: `${inst.product.toUpperCase()} installation reported a ${f.severity} finding from ${f.engine || 'unknown engine'}.`,
+          hotelId: inst.hotel_id, installationId: inst.id,
+          dedupeKey: `finding:${inst.id}:${f.fingerprint}`
+        }).catch(() => {});
+      }
+    }
+    return res.json({ ok: true, accepted });
+  } catch (err) {
+    if (err instanceof san.ValidationError) return jsonError(res, err.status, err.message, 'VALIDATION');
+    console.error('findings error', err.message);
+    return jsonError(res, 500, 'Could not store findings.', 'SERVER');
+  }
+});
+
+router.post('/installations/heartbeat', verifyInstallation, async (req, res) => {
+  try {
+    const body = req.body || {};
+    san.rejectUnknownKeys(body, ['appVersion', 'runtimeVersion', 'os', 'arch', 'domain', 'status', 'queueDepth', 'metadata'], 'heartbeat');
+    const inst = req.installation;
+    const appVersion = san.str(body.appVersion, 40, 'appVersion');
+    const runtimeVersion = san.str(body.runtimeVersion, 60, 'runtimeVersion');
+    const osName = san.str(body.os, 80, 'os');
+    const arch = san.str(body.arch, 40, 'arch');
+    const domain = san.str(body.domain, 200, 'domain');
+    const status = body.status && ['online', 'degraded'].includes(body.status) ? body.status : 'online';
+    await db.query(
+      `UPDATE installations SET last_heartbeat_at = ?, updated_at = ?, status = CASE WHEN status = 'suspended' OR status = 'revoked' THEN status ELSE 'active' END,
+         app_version = COALESCE(?, app_version), runtime_version = COALESCE(?, runtime_version), os = COALESCE(?, os),
+         arch = COALESCE(?, arch), domain = COALESCE(?, domain), environment = COALESCE(environment, 'production') WHERE id = ?`,
+      [sec.now(), sec.now(), appVersion, runtimeVersion, osName, arch, domain, inst.id]
+    );
+    return res.json({ ok: true, config: reportingConfig(), serverTime: sec.now(), reportedStatus: status });
+  } catch (err) {
+    if (err instanceof san.ValidationError) return jsonError(res, err.status, err.message, 'VALIDATION');
+    console.error('heartbeat error', err.message);
+    return jsonError(res, 500, 'Heartbeat failed.', 'SERVER');
+  }
+});
+
+router.get('/installations/config', verifyInstallation, (req, res) => {
+  return res.json({ ok: true, config: reportingConfig(), serverTime: sec.now() });
+});
+
+router.post('/installations/rotate-credentials', verifyInstallation, async (req, res) => {
+  try {
+    const body = req.body || {};
+    san.rejectUnknownKeys(body, [], 'rotate request');
+    const inst = req.installation;
+    const keyId = `ik_${sec.randomToken(8)}`;
+    const secret = sec.randomToken(32);
+    const nowIso = sec.now();
+    await db.query('UPDATE installation_credentials SET status = ?, rotated_at = ? WHERE id = ?', ['rotated', nowIso, req.credential.id]);
+    await db.query(
+      'INSERT INTO installation_credentials (id, installation_id, key_id, secret_enc, status, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      [sec.uuid(), inst.id, keyId, sec.encrypt(secret), 'active', nowIso]
+    );
+    await audit(null, 'installation.credentials_rotated', 'installation', inst.id, { keyId, self: true });
+    return res.json({ ok: true, keyId, secret, rotatedAt: nowIso });
+  } catch (err) {
+    if (err instanceof san.ValidationError) return jsonError(res, err.status, err.message, 'VALIDATION');
+    console.error('rotate error', err.message);
+    return jsonError(res, 500, 'Credential rotation failed.', 'SERVER');
+  }
+});
+
+router.get('/health', async (req, res) => {
+  try {
+    await db.query('SELECT 1');
+    return res.json({ ok: true, service: 'nexuzy-central-diagnostics', version: config.version, database: 'ok', time: sec.now() });
+  } catch (err) {
+    return res.status(503).json({ ok: false, database: 'error' });
+  }
+});
+
+module.exports = { router, audit, rateLimit, reportingConfig };
