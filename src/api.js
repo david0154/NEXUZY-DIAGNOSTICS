@@ -157,6 +157,39 @@ async function fillHotelContact(hotel, contact, nowIso) {
   return hotel;
 }
 
+// Merge hotels that have the same contact email and hotel name. A new
+// installation used to create a fresh AUTO- hotel when it sent no hotel code,
+// which left duplicate rows with zero installations. Installations and their
+// data move to the best primary row (a named hotel first), then duplicates go.
+async function consolidateHotels(hotel, contact) {
+  if (!hotel || !contact || !contact.email || !contact.name) return hotel;
+  try {
+    const matches = await db.query(
+      `SELECT * FROM hotels WHERE LOWER(owner_email) = ? AND LOWER(name) = ? AND status = 'active'
+       ORDER BY CASE WHEN hotel_code LIKE 'AUTO-%' THEN 1 ELSE 0 END, created_at ASC`,
+      [contact.email, contact.name.toLowerCase()]
+    );
+    if (matches.length <= 1) return hotel;
+    const primary = matches[0];
+    for (const dup of matches.slice(1)) {
+      if (dup.id === primary.id) continue;
+      for (const table of ['installations', 'hotel_contacts', 'enrollment_tokens', 'diagnostic_events',
+        'crash_reports', 'security_events', 'health_snapshots', 'security_findings',
+        'dependency_findings', 'notifications']) {
+        try { await db.query(`UPDATE ${table} SET hotel_id = ? WHERE hotel_id = ?`, [primary.id, dup.id]); } catch (err) { /* ignore */ }
+      }
+      try {
+        await db.query('UPDATE audit_logs SET target_id = ? WHERE target_type = ? AND target_id = ?', [primary.id, 'hotel', dup.id]);
+      } catch (err) { /* ignore */ }
+      await db.query('DELETE FROM hotels WHERE id = ?', [dup.id]);
+    }
+    return primary;
+  } catch (err) {
+    console.error('hotel duplicate cleanup warning', err.message);
+    return hotel;
+  }
+}
+
 router.post('/installations/enroll', (req, res, next) => {
   if (!rateLimit(`enroll:${req.ip}`, 30, 60000)) return jsonError(res, 429, 'Too many enrollment attempts.', 'RATE_LIMITED');
   return next();
@@ -179,10 +212,20 @@ router.post('/installations/enroll', (req, res, next) => {
     if (autoEnroll) {
       if (process.env.AUTO_ENROLL === '0') throw new san.ValidationError('enrollmentToken is required.');
       const hotelCode = String(body.hotelCode || '').trim().toUpperCase();
+      const contact = cleanHotelContact(body);
       if (hotelCode) {
         if (!/^[A-Z0-9][A-Z0-9-]{2,31}$/.test(hotelCode)) throw new san.ValidationError('hotelCode must look like NEX-10001.');
         hotel = await db.one('SELECT * FROM hotels WHERE hotel_code = ?', [hotelCode]);
         if (hotel && hotel.status !== 'active') return jsonError(res, 403, 'Hotel account is suspended.', 'HOTEL_SUSPENDED');
+      }
+      // The same hotel already enrolled without a code: reuse that hotel record
+      // instead of creating a second AUTO- record for every new installation.
+      if (!hotel && contact.email && contact.name) {
+        hotel = await db.one(
+          `SELECT * FROM hotels WHERE LOWER(owner_email) = ? AND LOWER(name) = ? AND status = 'active'
+           ORDER BY CASE WHEN hotel_code LIKE 'AUTO-%' THEN 1 ELSE 0 END, created_at ASC LIMIT 1`,
+          [contact.email, contact.name.toLowerCase()]
+        );
       }
       if (!hotel) {
         let code = hotelCode;
@@ -192,7 +235,6 @@ router.post('/installations/enroll', (req, res, next) => {
             code = `AUTO-${sec.randomToken(3).toUpperCase()}`;
           }
         }
-        const contact = cleanHotelContact(body);
         const hotelName = contact.name || `${product.toUpperCase()} installation`;
         const fresh = {
           id: sec.uuid(), hotel_code: code, name: hotelName,
@@ -253,6 +295,7 @@ router.post('/installations/enroll', (req, res, next) => {
     }
     if (hotel.status !== 'active') return jsonError(res, 403, 'Hotel account is suspended.', 'HOTEL_SUSPENDED');
     hotel = await fillHotelContact(hotel, cleanHotelContact(body), nowIso);
+    hotel = await consolidateHotels(hotel, cleanHotelContact(body));
 
     let installationId = body.installationUuid ? String(body.installationUuid) : sec.uuid();
     if (!/^[a-f0-9-]{36}$/i.test(installationId)) throw new san.ValidationError('installationUuid must be a UUID.');
@@ -623,8 +666,12 @@ router.post('/installations/heartbeat', verifyInstallation, async (req, res) => 
     );
     // A heartbeat can carry the hotel's own business contact details. Only
     // blank or placeholder fields are filled; saved admin values stay as they are.
-    const hotel = await db.one('SELECT * FROM hotels WHERE id = ?', [inst.hotel_id]);
-    if (hotel) await fillHotelContact(hotel, cleanHotelContact(body), nowIso);
+    let hotel = await db.one('SELECT * FROM hotels WHERE id = ?', [inst.hotel_id]);
+    const contact = cleanHotelContact(body);
+    if (hotel) {
+      hotel = await fillHotelContact(hotel, contact, nowIso);
+      hotel = await consolidateHotels(hotel, contact);
+    }
     return res.json({ ok: true, config: reportingConfig(), serverTime: sec.now(), reportedStatus: status });
   } catch (err) {
     if (err instanceof san.ValidationError) return jsonError(res, err.status, err.message, 'VALIDATION');

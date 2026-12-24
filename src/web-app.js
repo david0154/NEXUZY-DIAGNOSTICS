@@ -500,17 +500,19 @@ router.get('/system-health', au.requireAuth('health.view'), wrap(async (req, res
       const cpuLine = [d.cpuUsagePct != null ? `${metric(d.cpuUsagePct)}% used` : '', d.processors != null ? `${metric(d.processors, 0)} cores` : '', d.loadAvg1 != null ? `load ${metric(d.loadAvg1, 2)}` : ''].filter(Boolean).join(' · ');
       const memLine = d.memoryTotalMb != null ? `${mbText(d.memoryUsedMb)} of ${mbText(d.memoryTotalMb)}${d.memoryUsedPct != null ? ` (${metric(d.memoryUsedPct)}%)` : ''}` : '';
       const diskLine = d.diskTotalGb != null ? `${metric(d.diskFreeGb)} GB free of ${metric(d.diskTotalGb)} GB${d.diskUsedPct != null ? ` (${metric(d.diskUsedPct)}% used)` : ''}` : '';
-      const runtimeLine = [snap ? snap.runtime_version || '' : '', snap && snap.os ? `${snap.os}${snap.arch ? '/' + snap.arch : ''}` : '', d.uptimeHours != null ? `up ${metric(d.uptimeHours, 1)} h` : ''].filter(Boolean).join(' · ');
+      const installRuntime = [inst.runtime_version || '', [inst.os || '', inst.arch || ''].filter(Boolean).join('/')].filter(Boolean).join(' · ');
+      const runtimeLine = [snap ? (snap.runtime_version || '') : (inst.runtime_version || ''), snap ? (snap.os ? `${snap.os}${snap.arch ? '/' + snap.arch : ''}` : '') : [inst.os || '', inst.arch || ''].filter(Boolean).join('/'), d.uptimeHours != null ? `up ${metric(d.uptimeHours, 1)} h` : ''].filter(Boolean).join(' · ') || installRuntime;
+      const noSnap = '<span class="small muted">No health snapshot yet</span>';
       return `<tr>
       <td>${e(inst.hotel_name || '')}<div class="small muted">${e(inst.name || inst.id)}</div></td>
       <td>${e(String(inst.product).toUpperCase())}<div class="small muted">${e(inst.app_version || '')}</div></td>
       <td>${badge(isOnline(inst) ? 'online' : 'offline')}<div class="small muted">${e(inst.last_heartbeat_at || 'never')}</div></td>
-      <td>${snap ? badge(snap.runtime_ok ? 'ok' : 'failed') : badge('unknown')}<div class="small muted">${e(runtimeLine)}</div></td>
-      <td>${snap ? badge(snap.database_ok ? 'ok' : 'failed') : badge('unknown')}</td>
-      <td>${snap ? badge(snap.cpu_band) : badge('unknown')}<div class="small">${e(cpuLine)}</div>${d.cpuModel ? `<div class="small muted">${e(d.cpuModel)}</div>` : ''}</td>
-      <td>${snap ? badge(snap.memory_band) : badge('unknown')}<div class="small">${e(memLine)}</div></td>
-      <td>${snap ? badge(snap.disk_band) : badge('unknown')}<div class="small">${e(diskLine)}</div></td>
-      <td class="small muted">${e(snap ? snap.captured_at : '')}</td>
+      <td>${snap ? badge(snap.runtime_ok ? 'ok' : 'failed') : badge('unknown')}<div class="small muted">${e(runtimeLine)}</div>${snap ? '' : '<div class="small muted">No health snapshot yet</div>'}</td>
+      <td>${snap ? badge(snap.database_ok ? 'ok' : 'failed') : noSnap}</td>
+      <td>${snap ? badge(snap.cpu_band) : noSnap}<div class="small">${e(cpuLine)}</div>${d.cpuModel ? `<div class="small muted">${e(d.cpuModel)}</div>` : ''}</td>
+      <td>${snap ? badge(snap.memory_band) : noSnap}<div class="small">${e(memLine)}</div></td>
+      <td>${snap ? badge(snap.disk_band) : noSnap}<div class="small">${e(diskLine)}</div></td>
+      <td class="small muted">${e(snap ? snap.captured_at : 'never')}</td>
     </tr>`;
     }).join('') || '<tr><td colspan="9" class="muted">No installations yet.</td></tr>'}
     </table>`;
