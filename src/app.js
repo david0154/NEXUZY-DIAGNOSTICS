@@ -1,5 +1,33 @@
 const express = require('express');
 const config = require('./config');
+const db = require('./db');
+const sec = require('./security');
+
+const DEFAULT_TEMPLATES = [
+  ['critical_alert', 'Critical diagnostic alert', 'A critical diagnostic event was reported. Open the central dashboard for sanitized details.'],
+  ['security_advisory', 'Nexuzy security advisory', 'A security advisory has been published. Review the Security Intelligence page for affected products and recommended actions.'],
+  ['hotel_notification', 'Nexuzy diagnostics notice', 'There is a new diagnostic notice for your hotel. Sign in to the central dashboard or contact support.']
+];
+
+let startupPromise = null;
+function initializeDatabase() {
+  if (!startupPromise) {
+    startupPromise = (async () => {
+      await db.init();
+      for (const [name, subject, body] of DEFAULT_TEMPLATES) {
+        const existing = await db.one('SELECT id FROM email_templates WHERE name = ?', [name]);
+        if (!existing) {
+          await db.query('INSERT INTO email_templates (id, name, subject, body, updated_at) VALUES (?, ?, ?, ?, ?)',
+            [sec.uuid(), name, subject, body, sec.now()]);
+        }
+      }
+    })().catch(err => {
+      startupPromise = null;
+      throw err;
+    });
+  }
+  return startupPromise;
+}
 const { router: apiRouter } = require('./api');
 const webAuth = require('./web-auth');
 const webApp = require('./web-app');
@@ -10,6 +38,15 @@ function createApp() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  // Vercel invokes this exported Express app directly, without src/server.js.
+  // Initialize the schema once per warm serverless instance before handling requests.
+  app.use((req, res, next) => {
+    initializeDatabase().then(next).catch(err => {
+      console.error('Database initialization failed:', err && (err.stack || err.message));
+      if (!res.headersSent) res.status(503).json({ ok: false, error: 'Service temporarily unavailable.' });
+    });
+  });
 
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -54,4 +91,8 @@ function createApp() {
   return app;
 }
 
-module.exports = { createApp };
+// Export the Express application itself for Vercel's Node.js runtime.
+// Keep createApp as a property for the traditional src/server.js entry point.
+const app = createApp();
+app.createApp = createApp;
+module.exports = app;

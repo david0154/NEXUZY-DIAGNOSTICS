@@ -62,11 +62,19 @@ if (appKey.length < 32) {
   throw new Error('APP_KEY must be at least 32 characters.');
 }
 
+// Vercel's Supabase integration prefixes connection variables with NX_.
+// Prefer the pooled connection for serverless deployments.
+const databaseUrl = env.DATABASE_URL
+  || env.NX_POSTGRES_URL
+  || env.NX_POSTGRES_PRISMA_URL
+  || env.NX_POSTGRES_URL_NON_POOLING
+  || '';
+
 // Report every missing required variable at once, before the server starts.
 const dbDriver = env.DB_DRIVER || (isTest ? 'memory' : 'pg');
 if (env.NODE_ENV === 'production') {
   const missing = [];
-  if (!env.DATABASE_URL && dbDriver !== 'memory') missing.push('DATABASE_URL');
+  if (!databaseUrl && dbDriver !== 'memory') missing.push('DATABASE_URL or NX_POSTGRES_URL');
   if (missing.length) {
     throw new Error('Missing required environment variables: ' + missing.join(', ') + '. Add them to the service environment variables and deploy again.');
   }
@@ -75,11 +83,11 @@ if (env.NODE_ENV === 'production') {
 const config = {
   port: Number(env.PORT || 8090),
   host: env.HOST || '0.0.0.0',
-  baseUrl: (env.BASE_URL || 'https://nx.onvoroa.com').replace(/\/+$/, ''),
+  baseUrl: (env.BASE_URL || 'https://ncds.nexuzy.in').replace(/\/+$/, ''),
   nodeEnv: env.NODE_ENV || 'development',
   isTest,
   dbDriver,
-  databaseUrl: env.DATABASE_URL || '',
+  databaseUrl,
   appKey,
   appKeySource,
   dataDir,

@@ -333,6 +333,7 @@ async function main() {
     })
   });
   assert.strictEqual(autoFilledRes.status, 201, await autoFilledRes.clone().text());
+  const autoFilled = await autoFilledRes.json();
   autoHotel = await db.one('SELECT * FROM hotels WHERE hotel_code = ?', ['AUTOCT-1']);
   assert.strictEqual(autoHotel.name, 'Nexuzy Hotel');
   assert.strictEqual(autoHotel.owner_email, 'owner@nexuzyhotel.example');
@@ -357,6 +358,32 @@ async function main() {
   assert.strictEqual(autoHotel.owner_name, 'Asha');
   assert.strictEqual(autoHotel.owner_email, 'manager@nexuzyhotel.example');
   pass('admin can edit hotel contact details in the dashboard');
+
+  // A heartbeat fills blank hotel contact details and never overwrites saved values.
+  const hbAdmin = await signedPost(autoFilled, '/api/v1/installations/heartbeat', {
+    appVersion: '1.4.0', hotelEmail: 'other@nexuzyhotel.example', hotelPhone: '+91 90000 00001', hotelCity: 'Delhi', hotelCountry: 'India'
+  });
+  assert.strictEqual(hbAdmin.status, 200, JSON.stringify(hbAdmin.data));
+  autoHotel = await db.one('SELECT * FROM hotels WHERE id = ?', [autoHotel.id]);
+  assert.strictEqual(autoHotel.owner_email, 'manager@nexuzyhotel.example');
+  assert.strictEqual(autoHotel.phone, '+91 90000 00000');
+  const blankHbRes = await fetch(serverBase + '/api/v1/installations/enroll', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hotelCode: 'AUTOCT-2', hotelName: 'PMS installation', product: 'booking', name: 'blank heartbeat booking' })
+  });
+  assert.strictEqual(blankHbRes.status, 201, await blankHbRes.clone().text());
+  const blankHb = await blankHbRes.json();
+  const hbFill = await signedPost(blankHb, '/api/v1/installations/heartbeat', {
+    appVersion: '1.3.9', hotelName: 'Hotel New', hotelEmail: 'new@hotel.example', hotelPhone: '+91 91111 11111', hotelCity: 'Jaipur', hotelCountry: 'India'
+  });
+  assert.strictEqual(hbFill.status, 200, JSON.stringify(hbFill.data));
+  const newHotel = await db.one('SELECT * FROM hotels WHERE hotel_code = ?', ['AUTOCT-2']);
+  assert.strictEqual(newHotel.name, 'Hotel New');
+  assert.strictEqual(newHotel.owner_email, 'new@hotel.example');
+  assert.strictEqual(newHotel.phone, '+91 91111 11111');
+  assert.strictEqual(newHotel.city, 'Jaipur');
+  assert.strictEqual(newHotel.country, 'India');
+  pass('heartbeat fills blank hotel contact details and keeps saved values');
 
   // Installation A cannot sign as installation B.
   const crossText = JSON.stringify({ appVersion: '1.4.0' });

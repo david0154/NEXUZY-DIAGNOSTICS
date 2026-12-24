@@ -143,7 +143,7 @@ async function fillHotelContact(hotel, contact, nowIso) {
   let changed = false;
   if ((!next.name || /^(pms|booking) installation$/i.test(next.name)) && contact.name) { next.name = contact.name; changed = true; }
   if ((!next.owner_name || next.owner_name === '-') && contact.ownerName) { next.owner_name = contact.ownerName; changed = true; }
-  if ((!next.owner_email || next.owner_email === 'unknown@invalid') && contact.email) { next.owner_email = contact.email; changed = true; }
+  if ((!next.owner_email || next.owner_email === 'unknown@invalid' || /(\.invalid|@invalid)$/i.test(next.owner_email)) && contact.email) { next.owner_email = contact.email; changed = true; }
   if (!next.phone && contact.phone) { next.phone = contact.phone; changed = true; }
   if (!next.city && contact.city) { next.city = contact.city; changed = true; }
   if (!next.country && contact.country) { next.country = contact.country; changed = true; }
@@ -606,8 +606,9 @@ router.post('/findings', verifyInstallation, async (req, res) => {
 router.post('/installations/heartbeat', verifyInstallation, async (req, res) => {
   try {
     const body = req.body || {};
-    san.rejectUnknownKeys(body, ['appVersion', 'runtimeVersion', 'os', 'arch', 'domain', 'status', 'queueDepth', 'metadata'], 'heartbeat');
+    san.rejectUnknownKeys(body, ['appVersion', 'runtimeVersion', 'os', 'arch', 'domain', 'status', 'queueDepth', 'metadata', 'hotelName', 'hotelEmail', 'hotelPhone', 'hotelCity', 'hotelCountry', 'ownerName'], 'heartbeat');
     const inst = req.installation;
+    const nowIso = sec.now();
     const appVersion = san.str(body.appVersion, 40, 'appVersion');
     const runtimeVersion = san.str(body.runtimeVersion, 60, 'runtimeVersion');
     const osName = san.str(body.os, 80, 'os');
@@ -618,8 +619,12 @@ router.post('/installations/heartbeat', verifyInstallation, async (req, res) => 
       `UPDATE installations SET last_heartbeat_at = ?, updated_at = ?, status = CASE WHEN status = 'suspended' OR status = 'revoked' THEN status ELSE 'active' END,
          app_version = COALESCE(?, app_version), runtime_version = COALESCE(?, runtime_version), os = COALESCE(?, os),
          arch = COALESCE(?, arch), domain = COALESCE(?, domain), environment = COALESCE(environment, 'production') WHERE id = ?`,
-      [sec.now(), sec.now(), appVersion, runtimeVersion, osName, arch, domain, inst.id]
+      [nowIso, nowIso, appVersion, runtimeVersion, osName, arch, domain, inst.id]
     );
+    // A heartbeat can carry the hotel's own business contact details. Only
+    // blank or placeholder fields are filled; saved admin values stay as they are.
+    const hotel = await db.one('SELECT * FROM hotels WHERE id = ?', [inst.hotel_id]);
+    if (hotel) await fillHotelContact(hotel, cleanHotelContact(body), nowIso);
     return res.json({ ok: true, config: reportingConfig(), serverTime: sec.now(), reportedStatus: status });
   } catch (err) {
     if (err instanceof san.ValidationError) return jsonError(res, err.status, err.message, 'VALIDATION');

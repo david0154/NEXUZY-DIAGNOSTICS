@@ -1,4 +1,5 @@
 const auth = require('./auth');
+const config = require('./config');
 
 function e(value) {
   return String(value === null || value === undefined ? '' : value)
@@ -99,9 +100,12 @@ function layout({ title, auth: authObj, active, body, formTokenValue }) {
     <div class="user">${e(user.full_name)}<br>${e(user.role.replace(/_/g, ' '))}<br>
     <form method="post" action="/logout" style="margin-top:6px">${csrf({ session: authObj.session })}<button class="secondary" style="padding:4px 8px;font-size:11px;margin-top:2px">Log out</button></form></div>
   </aside>` : '';
+  const keyWarning = config.nodeEnv === 'production' && config.appKeySource === 'ephemeral'
+    ? '<div class="error">APP_KEY is not set and the data folder is not writable. Set APP_KEY in the service environment variables (for example in Vercel → Settings → Environment Variables). Without it, saved installation credentials cannot be read after a restart, so installations and hotel contact stay empty.</div>'
+    : '';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>${e(title)} - Nexuzy Central Diagnostics</title><style>${CSS}</style></head><body>
-  <div class="shell">${side}<main class="main">${body}</main></div></body></html>`;
+  <div class="shell">${side}<main class="main">${keyWarning}${body}</main></div></body></html>`;
 }
 
 function authLayout({ title, body }) {

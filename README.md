@@ -5,9 +5,10 @@ It receives sanitized diagnostic data from pre-integrated installations, shows
 it in a protected dashboard, and supports AI analysis, security findings and
 notifications.
 
-Public host: `https://nx.onvoroa.com` (Voroa web service plus managed
-PostgreSQL). See [docs/CENTRAL_DIAGNOSTICS.md](../docs/CENTRAL_DIAGNOSTICS.md)
-for the full deployment guide.
+Public host: `https://central.example.com` (Vercel serverless app plus Supabase
+PostgreSQL; Voroa is also supported). See
+[docs/CENTRAL_DIAGNOSTICS.md](../docs/CENTRAL_DIAGNOSTICS.md) for the full
+deployment guide.
 
 ## What it collects
 
@@ -48,17 +49,17 @@ mandatory; recovery codes are shown once.
 | --- | --- |
 | `NODE_ENV` | `production` on the server |
 | `PORT` | HTTP port (default `3000`) |
-| `BASE_URL` | Public URL, e.g. `https://nx.onvoroa.com` |
-| `DATABASE_URL` | PostgreSQL connection string (managed database) |
+| `BASE_URL` | Public URL, e.g. `https://central.example.com` |
+| `DATABASE_URL` | PostgreSQL connection string. On Vercel, `NX_POSTGRES_URL` from the Supabase integration is used when `DATABASE_URL` is empty |
 | `DB_DRIVER` | `pg` for PostgreSQL, `memory` for local tests |
-| `APP_KEY` | 32+ random characters. Encrypts stored secrets. If empty in production, one is generated into `data/app-key` |
+| `APP_KEY` | 32+ random characters. Encrypts stored secrets. **Required on Vercel.** On a normal server with a writable disk, an empty value generates `data/app-key` |
 | `AUTO_ENROLL` | Default `1`: every PMS and Booking installation enrolls without a token. Set `0` to require tokens |
 | `DIAGNOSTICS_SETUP_TOKEN` | One-time token for `/setup`. Remove it after setup |
 | `COOKIE_SECURE` | `1` on HTTPS |
 | `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL` | Optional OpenAI-compatible provider |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | Optional email notices |
 
-Agents use built-in defaults (`https://nx.onvoroa.com`, product
+Node.js 20 or newer is required. Agents use built-in defaults (`https://central.example.com`, product
 `pms` or `booking`). A deployment admin can override them with
 `NEXUZY_DIAGNOSTICS_URL`, `NEXUZY_DIAGNOSTICS_PRODUCT`,
 `NEXUZY_DIAGNOSTICS_ENROLLMENT_TOKEN`, `NEXUZY_DIAGNOSTICS_HOTEL_CODE` and

@@ -136,14 +136,18 @@ router.get('/hotels', au.requireAuth('hotels.view'), wrap(async (req, res) => {
         <label style="display:inline"><input type="checkbox" name="newHotel" value="1" checked> New hotel (create master record now)</label>
         <button type="submit">Create hotel</button>
       </form></div>` : ''}
-    <table><tr><th>Hotel code</th><th>Name</th><th>Owner</th><th>Contact</th><th>Installations</th><th>Online</th><th>Status</th><th>Registered</th></tr>
+    <p class="small muted">Hotel contact details come from the installation during enrollment and heartbeat, or from an administrator with Edit. Blank fields are shown as "Not set". Saved values are never overwritten by an installation.</p>
+    <table><tr><th>Hotel code</th><th>Hotel name</th><th>Owner / manager</th><th>Email</th><th>Phone</th><th>City</th><th>Country</th><th>Installations</th><th>Online</th><th>Status</th><th>Registered</th></tr>
     ${hotels.map(h => {
       const stat = byHotel[h.id] || { n: 0, online: 0 };
+      const owner = h.owner_name && h.owner_name !== '-' ? h.owner_name : '';
+      const email = h.owner_email && h.owner_email !== 'unknown@invalid' ? h.owner_email : '';
+      const val = (value) => value ? e(value) : '<span class="muted">Not set</span>';
       return `<tr><td><code>${e(h.hotel_code)}</code></td><td>${e(h.name)}<div class="small muted">${e(h.id)}</div></td>
-        <td>${e(h.owner_name)}<div class="small muted">${e(h.owner_email)}</div></td>
-        <td class="small">${e(h.phone || '')} ${e(h.city || '')} ${e(h.country || '')}</td>
+        <td>${val(owner)}</td><td class="small">${val(email)}</td>
+        <td class="small">${val(h.phone)}</td><td class="small">${val(h.city)}</td><td class="small">${val(h.country)}</td>
         <td>${e(stat.n)}</td><td>${e(stat.online)}</td><td>${badge(h.status)}${manage ? ` <a class="small" href="/hotels/${e(h.id)}/edit">Edit</a>` : ''}</td><td class="small muted">${e(h.created_at)}</td></tr>`;
-    }).join('') || '<tr><td colspan="8" class="muted">No hotels yet. Create one, then create an enrollment token in Settings.</td></tr>'}
+    }).join('') || '<tr><td colspan="11" class="muted">No hotels yet. Create one, then create an enrollment token in Settings. New installations enroll automatically.</td></tr>'}
     </table>`;
   render(req, res, 'Hotels', '/hotels', body);
 }));
@@ -224,7 +228,9 @@ router.post('/hotels/:id/status', au.requireAuth('hotels.manage'), wrap(async (r
 // ---------- Installations ----------
 router.get('/installations', au.requireAuth('installations.view'), wrap(async (req, res) => {
   const rows = await db.query(
-    `SELECT i.*, h.name AS hotel_name, h.hotel_code FROM installations i LEFT JOIN hotels h ON h.id = i.hotel_id
+    `SELECT i.*, h.name AS hotel_name, h.hotel_code, h.owner_email AS hotel_email, h.phone AS hotel_phone,
+            h.city AS hotel_city, h.country AS hotel_country
+     FROM installations i LEFT JOIN hotels h ON h.id = i.hotel_id
      ORDER BY i.created_at DESC LIMIT 500`
   );
   const manage = au.can(req.auth.user.role, 'installations.manage');
@@ -234,7 +240,8 @@ router.get('/installations', au.requireAuth('installations.view'), wrap(async (r
     <table><tr><th>Installation</th><th>Hotel</th><th>Product</th><th>Version / Runtime</th><th>OS</th><th>Last heartbeat</th><th>Credential</th><th>Status</th>${manage ? '<th>Actions</th>' : ''}</tr>
     ${rows.map(i => `<tr>
       <td>${e(i.name || '')}<div class="small muted">${e(i.id)}</div></td>
-      <td>${e(i.hotel_name || '')}<div class="small muted">${e(i.hotel_code || '')}</div></td>
+      <td>${e(i.hotel_name || '')}<div class="small muted">${e(i.hotel_code || '')}</div>
+        <div class="small muted">${e([i.hotel_email && i.hotel_email !== 'unknown@invalid' ? i.hotel_email : '', i.hotel_phone || '', i.hotel_city || '', i.hotel_country || ''].filter(Boolean).join(' · ') || 'No hotel contact yet')}</div></td>
       <td>${e(String(i.product).toUpperCase())}<div class="small muted">${e(i.environment || '')} ${e(i.domain || '')}</div></td>
       <td>${e(i.app_version || 'unknown')}<div class="small muted">${e(i.runtime_version || '')}</div></td>
       <td class="small">${e(i.os || '')} ${e(i.arch || '')}</td>

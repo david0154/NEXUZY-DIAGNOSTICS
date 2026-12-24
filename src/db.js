@@ -13,11 +13,31 @@ function createPool() {
   }
   const { Pool } = require('pg');
   if (!config.databaseUrl) throw new Error('DATABASE_URL is required when DB_DRIVER=pg.');
+
+  // node-postgres treats sslmode=require as certificate verification and lets
+  // URL SSL parameters override the explicit ssl object. Supabase's default
+  // connection URL can therefore fail with SELF_SIGNED_CERT_IN_CHAIN.
+  // Remove URL SSL options and configure TLS explicitly. For full certificate
+  // verification, set SUPABASE_CA_CERT to the PEM contents of Supabase's
+  // project CA certificate in the deployment environment.
+  const connection = new URL(config.databaseUrl);
+  for (const key of ['sslmode', 'sslrootcert', 'sslcert', 'sslkey', 'uselibpqcompat']) {
+    connection.searchParams.delete(key);
+  }
+  const ca = process.env.SUPABASE_CA_CERT || '';
+  const ssl = ca
+    ? { ca, rejectUnauthorized: true }
+    : { rejectUnauthorized: false };
+
+  if (!ca && config.nodeEnv === 'production') {
+    console.warn('[database] TLS is enabled but certificate verification is disabled. Set SUPABASE_CA_CERT to the Supabase project CA certificate for verified TLS.');
+  }
+
   return new Pool({
-    connectionString: config.databaseUrl,
+    connectionString: connection.toString(),
     max: 8,
     idleTimeoutMillis: 30000,
-    ssl: /sslmode=require/.test(config.databaseUrl) ? { rejectUnauthorized: false } : false
+    ssl
   });
 }
 

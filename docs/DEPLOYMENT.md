@@ -1,9 +1,13 @@
-# Deployment on Voroa (https://nx.onvoroa.com)
+# Deployment (https://central.example.com)
 
-The public URL of the central service is `https://nx.onvoroa.com`.
+The public URL of the central service is `https://central.example.com`.
 
-The central service runs as a Node.js web service and uses a managed
-PostgreSQL database. Keep this code in a separate private repository. Never
+The current production host is Vercel with Supabase PostgreSQL. Voroa with a
+managed PostgreSQL database is also supported. The steps below apply to both;
+for Vercel, use the environment variables in the project settings, set
+`APP_KEY` (required because Vercel has no writable data folder), and use
+Node.js 20 or newer. Vercel's Supabase integration provides `NX_POSTGRES_URL`;
+the app uses it when `DATABASE_URL` is empty. Keep this code in a separate private repository. Never
 commit `.env`, keys, setup tokens or installation credentials.
 
 See also `docs/CENTRAL_DIAGNOSTICS.md` in the main repository for the steps
@@ -16,7 +20,7 @@ that connect Nexuzy PMS and Nexuzy Booking.
 - Health check path: `/api/v1/health` (returns `{"ok":true,"database":"ok"}`)
 - Migrations: `npm run migrate` (safe to run again; the server also runs
   schema setup on start)
-- Node version: 18.17 or newer (20 is recommended)
+- Node version: 20 or newer (required by nodemailer 11)
 
 The repository contains a `Dockerfile` if the host runs containers.
 
@@ -26,7 +30,7 @@ Set these in the web service settings:
 
 - `NODE_ENV=production`
 - `PORT` (use the port the host provides)
-- `BASE_URL=https://nx.onvoroa.com`
+- `BASE_URL=https://central.example.com`
 - `DATABASE_URL` (from the managed PostgreSQL service; copy as given)
 - `APP_KEY` (recommended: 32+ random characters; keep a backup in a password
   manager). If it is empty, the server generates one and saves it to
@@ -42,8 +46,8 @@ If the deploy log shows `Missing required environment variables: DATABASE_URL`,
 the service has no managed PostgreSQL connection string yet. Add the
 variables from section 2 in the host panel, then deploy again.
 
-The app runs on Node 18.17 or newer. `nodemailer` is pinned to version 6 so it
-works on Node 18, which some hosts use even when they show Node 20.
+The app runs on Node 20 or newer. `nodemailer` is version 11 with the security
+fixes for the published advisories.
 
 Voroa installs dependencies from `package.json` before it runs the build
 command. To avoid a double install, leave the build command empty or use
@@ -51,7 +55,7 @@ command. To avoid a double install, leave the build command empty or use
 
 ## 3. Custom domain
 
-Add `nx.onvoroa.com` as the custom domain of the web service and create the
+Add `central.example.com` as the custom domain of the web service and create the
 DNS record that the host shows. Wait for HTTPS to become active. The server
 redirects HTTP to HTTPS when `BASE_URL` starts with `https://`.
 
@@ -62,7 +66,7 @@ host panel.
 
 ## 4. First administrator
 
-1. Open `https://nx.onvoroa.com/setup`.
+1. Open `https://central.example.com/setup`.
 2. Enter `DIAGNOSTICS_SETUP_TOKEN`.
 3. Create the super administrator account. The password is stored as a hash.
 4. Enroll two-factor authentication with an authenticator app. Save the
