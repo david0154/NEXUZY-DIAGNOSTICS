@@ -3,6 +3,7 @@ const db = require('./db');
 const sec = require('./security');
 const au = require('./auth');
 const V = require('./views');
+const api = require('./api');
 const { wrap } = require('./web-auth');
 const { e, layout, badge, csrf, flash } = V;
 
@@ -227,6 +228,9 @@ router.post('/hotels/:id/status', au.requireAuth('hotels.manage'), wrap(async (r
 
 // ---------- Installations ----------
 router.get('/installations', au.requireAuth('installations.view'), wrap(async (req, res) => {
+  // Merge duplicate rows for the same host before the list is shown, so the
+  // page never shows old duplicate installations for one website or PMS.
+  await api.consolidateAllInstallations();
   const rows = await db.query(
     `SELECT i.*, h.name AS hotel_name, h.hotel_code, h.owner_email AS hotel_email, h.phone AS hotel_phone,
             h.city AS hotel_city, h.country AS hotel_country

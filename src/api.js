@@ -190,6 +190,72 @@ async function consolidateHotels(hotel, contact) {
   }
 }
 
+// One website or one PMS computer must appear once per hotel and product.
+// Auto-enrollment used to add a new installation row each time the local agent
+// lost its state or retried, which filled the Installations page with duplicate
+// rows for the same host. A matching re-enrollment now reuses the existing row
+// and rotates its credential, and duplicate rows are merged into the row that
+// is still active.
+function sameInstallKey(a, b) {
+  const norm = (value) => String(value || '').trim().toLowerCase();
+  const nameA = norm(a.name);
+  const nameB = norm(b.name);
+  if (!nameA || nameA !== nameB) return false;
+  const domainA = norm(a.domain);
+  const domainB = norm(b.domain);
+  // An older duplicate row may have no saved domain yet, so an empty domain
+  // matches. Two different non-empty domains mean two different hosts.
+  return domainA === domainB || domainA === '' || domainB === '';
+}
+
+async function consolidateInstallations(keep, hotelId, product) {
+  if (!keep || !keep.id) return;
+  try {
+    const rows = await db.query(
+      'SELECT * FROM installations WHERE hotel_id = ? AND product = ? AND id <> ?',
+      [hotelId, product, keep.id]
+    );
+    for (const dup of rows) {
+      if (!sameInstallKey(keep, dup)) continue;
+      for (const table of ['diagnostic_events', 'crash_reports', 'security_events', 'health_snapshots', 'security_findings', 'dependency_findings']) {
+        try {
+          await db.query(`UPDATE ${table} SET installation_id = ? WHERE installation_id = ?`, [keep.id, dup.id]);
+        } catch (err) {
+          try { await db.query(`DELETE FROM ${table} WHERE installation_id = ?`, [dup.id]); } catch (e2) { /* ignore */ }
+        }
+      }
+      try { await db.query('DELETE FROM installation_credentials WHERE installation_id = ?', [dup.id]); } catch (err) { /* ignore */ }
+      await db.query('DELETE FROM installations WHERE id = ?', [dup.id]);
+    }
+  } catch (err) {
+    console.error('installation duplicate cleanup warning', err.message);
+  }
+}
+
+// Clean duplicate rows for every hotel. Called when an administrator opens the
+// Installations page, so old duplicates disappear without waiting for a
+// heartbeat. The newest active row of each host is kept.
+async function consolidateAllInstallations() {
+  try {
+    const rows = await db.query(
+      `SELECT * FROM installations
+       ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, CASE WHEN credential_status = 'active' THEN 0 ELSE 1 END,
+         last_heartbeat_at DESC, created_at DESC`
+    );
+    const kept = [];
+    for (const row of rows) {
+      const primary = kept.find(k => k.hotel_id === row.hotel_id && k.product === row.product && sameInstallKey(k, row));
+      if (!primary) {
+        kept.push(row);
+        continue;
+      }
+      await consolidateInstallations(primary, row.hotel_id, row.product);
+    }
+  } catch (err) {
+    console.error('installation cleanup warning', err.message);
+  }
+}
+
 router.post('/installations/enroll', (req, res, next) => {
   if (!rateLimit(`enroll:${req.ip}`, 30, 60000)) return jsonError(res, 429, 'Too many enrollment attempts.', 'RATE_LIMITED');
   return next();
@@ -297,8 +363,53 @@ router.post('/installations/enroll', (req, res, next) => {
     hotel = await fillHotelContact(hotel, cleanHotelContact(body), nowIso);
     hotel = await consolidateHotels(hotel, cleanHotelContact(body));
 
+    const installName = san.str(body.name, 160, 'name') || `${product.toUpperCase()} installation`;
+    const installDomain = san.str(body.domain, 200, 'domain');
     let installationId = body.installationUuid ? String(body.installationUuid) : sec.uuid();
     if (!/^[a-f0-9-]{36}$/i.test(installationId)) throw new san.ValidationError('installationUuid must be a UUID.');
+
+    // Automatic enrollment of the same host reuses its installation row. The
+    // local agent can lose its state or retry an enrollment; without this the
+    // Installations page collected a new duplicate row every time.
+    if (autoEnroll) {
+      const rows = await db.query('SELECT * FROM installations WHERE hotel_id = ? AND product = ?', [hotel.id, product]);
+      const ordered = rows.slice().sort((a, b) =>
+        String(b.last_heartbeat_at || b.created_at || '').localeCompare(String(a.last_heartbeat_at || a.created_at || '')));
+      let reuse = ordered.find(row => row.id === installationId && row.status !== 'suspended') || null;
+      if (!reuse) {
+        reuse = ordered.find(row => sameInstallKey({ name: installName, domain: installDomain }, row)
+          && row.status !== 'suspended' && row.status !== 'revoked' && row.credential_status !== 'revoked') || null;
+      }
+      if (reuse) {
+        const keyId = `ik_${sec.randomToken(8)}`;
+        const secret = sec.randomToken(32);
+        await db.query(
+          `UPDATE installations SET name = ?, environment = COALESCE(?, environment), app_version = ?, runtime_version = ?, os = ?, arch = ?,
+             domain = COALESCE(?, domain), status = 'active', credential_status = 'active', last_heartbeat_at = ?, updated_at = ? WHERE id = ?`,
+          [installName, san.str(body.environment, 40, 'environment') || null, san.str(body.appVersion, 40, 'appVersion'),
+            san.str(body.runtimeVersion, 60, 'runtimeVersion'), san.str(body.os, 80, 'os'), san.str(body.arch, 40, 'arch'),
+            installDomain || null, nowIso, nowIso, reuse.id]
+        );
+        await db.query("UPDATE installation_credentials SET status = 'rotated', rotated_at = ? WHERE installation_id = ? AND status = 'active'", [nowIso, reuse.id]);
+        await db.query(
+          'INSERT INTO installation_credentials (id, installation_id, key_id, secret_enc, status, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+          [sec.uuid(), reuse.id, keyId, sec.encrypt(secret), 'active', nowIso]
+        );
+        await consolidateInstallations({ ...reuse, name: installName, domain: installDomain }, hotel.id, product);
+        await audit(null, 'installation.enrolled', 'installation', reuse.id, { product, hotelId: hotel.id, keyId, autoEnrolled: true, reused: true, ip: req.ip });
+        return res.status(201).json({
+          ok: true,
+          hotelId: hotel.id,
+          hotelCode: hotel.hotel_code,
+          installationId: reuse.id,
+          product,
+          keyId,
+          secret,
+          config: reportingConfig()
+        });
+      }
+    }
+
     const existing = await db.one('SELECT id FROM installations WHERE id = ?', [installationId]);
     if (existing) return jsonError(res, 409, 'This installation UUID is already registered. Use a new installation UUID.', 'INSTALLATION_EXISTS');
 
@@ -671,6 +782,10 @@ router.post('/installations/heartbeat', verifyInstallation, async (req, res) => 
     if (hotel) {
       hotel = await fillHotelContact(hotel, contact, nowIso);
       hotel = await consolidateHotels(hotel, contact);
+      try {
+        const fresh = await db.one('SELECT * FROM installations WHERE id = ?', [inst.id]);
+        if (fresh) await consolidateInstallations(fresh, hotel.id, inst.product);
+      } catch (cleanupErr) { /* cleanup must not break heartbeat */ }
     }
     return res.json({ ok: true, config: reportingConfig(), serverTime: sec.now(), reportedStatus: status });
   } catch (err) {
@@ -715,4 +830,4 @@ router.get('/health', async (req, res) => {
   }
 });
 
-module.exports = { router, audit, rateLimit, reportingConfig };
+module.exports = { router, audit, rateLimit, reportingConfig, consolidateInstallations, consolidateAllInstallations };
