@@ -313,7 +313,6 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
   const AUTO_TEMPLATES = new Set(['welcome_pms', 'welcome_booking']);
   const manualTemplates = templates.filter(t => !AUTO_TEMPLATES.has(t.name));
   const hotels = await db.query('SELECT id, name, hotel_code, owner_name, owner_email FROM hotels ORDER BY name LIMIT 1000');
-  const emailTemplateTools = require('./services/mail-templates');
   const templateData = {};
   for (const t of templates) {
     const parsed = emailTemplateTools.parseTemplateBody(t.body || '');
