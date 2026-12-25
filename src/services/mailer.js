@@ -112,12 +112,15 @@ async function sendTemplate(name, to, vars = {}, overrides = {}) {
     : rendered.subject;
   let text = rendered.text;
   let html = rendered.html;
-  // An administrator can edit the complete message before sending. The edited
-  // text is still escaped and wrapped in the same branded Nexuzy layout.
+  // An administrator may edit the message before sending. Preserve the
+  // selected format so HTML source is never accidentally emailed as plain text.
   if (overrides.message) {
-    const merged = templates.mergeVars(vars);
-    text = templates.fillVars(String(overrides.message).slice(0, 8000), merged);
-    html = templates.renderEmail({ heading: subject, text });
+    const message = String(overrides.message).slice(0, 8000);
+    const format = overrides.messageFormat === 'html' ? 'html' : 'text';
+    const body = format === 'html' ? templates.HTML_TEMPLATE_MARKER + message : message;
+    const edited = templates.renderTemplate({ subject, body }, vars);
+    text = edited.text;
+    html = edited.html;
   }
   await sendMail({ to, subject, text, html, template: template.name });
   return { subject, text };

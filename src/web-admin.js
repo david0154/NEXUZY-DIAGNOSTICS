@@ -307,13 +307,17 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
   const templates = await db.query('SELECT * FROM email_templates ORDER BY name');
   const templateInfo = {};
   for (const item of require('./services/mail-templates').templateInfo()) templateInfo[item.name] = item;
+  const emailTemplateTools = require('./services/mail-templates');
   // Welcome mails send automatically on first registration. They are not in
   // the manual send list.
   const AUTO_TEMPLATES = new Set(['welcome_pms', 'welcome_booking']);
   const manualTemplates = templates.filter(t => !AUTO_TEMPLATES.has(t.name));
   const hotels = await db.query('SELECT id, name, hotel_code, owner_name, owner_email FROM hotels ORDER BY name LIMIT 1000');
   const templateData = {};
-  for (const t of templates) templateData[t.name] = { subject: t.subject || '', body: t.body || '' };
+  for (const t of templates) {
+    const parsed = emailTemplateTools.parseTemplateBody(t.body || '');
+    templateData[t.name] = { subject: t.subject || '', body: parsed.body, format: parsed.format };
+  }
   const hotelData = {};
   const emailToHotel = {};
   for (const h of hotels) {
@@ -380,8 +384,11 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
           <label>To</label><input type="email" name="to" id="send-to" required>
           <label>Subject (ready to send, edit if needed)</label>
           <input name="subject" id="send-subject" maxlength="200" placeholder="Choose a template">
-          <label>Complete message (ready to send, edit if needed)</label>
+          <label>Message format</label>
+          <select name="messageFormat" id="send-message-format"><option value="text">Plain text</option><option value="html">HTML email</option></select>
+          <label>Complete message (HTML source when HTML is selected)</label>
           <textarea name="message" id="send-message" rows="16" placeholder="Choose a template to load the complete message."></textarea>
+          <iframe id="send-email-preview" title="Email preview" sandbox="" style="width:100%;height:420px;border:1px solid #cbd5e1;border-radius:8px;background:#fff"></iframe>
           <label>Extra variables (one key=value per line, optional)</label>
           <textarea name="vars" id="send-vars" placeholder="hotel_name=Hotel Raj&#10;owner_name=Raj&#10;festival=Diwali"></textarea>
           <button type="submit">Send this message</button>
@@ -405,7 +412,10 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
         <form method="post" action="/smtp/templates/save">${csrf(req.auth)}
           <label>Template name</label><input name="name" required pattern="[a-z0-9_]{2,40}" placeholder="security_advisory">
           <label>Subject</label><input name="subject" required maxlength="200">
-          <label>Body (plain text with {{variables}})</label><textarea name="body" required></textarea>
+          <label>Body format</label><select name="body_format" id="template-body-format"><option value="text">Plain text</option><option value="html">HTML email</option></select>
+          <label>Body (use {{variables}} for personalization)</label><textarea name="body" id="template-body" rows="18" required></textarea>
+          <p class="small muted">HTML mode supports email-safe HTML and inline CSS. Scripts, forms, iframes, SVG and unsafe links are removed before sending.</p>
+          <iframe id="template-email-preview" title="Template preview" sandbox="" style="width:100%;height:420px;border:1px solid #cbd5e1;border-radius:8px;background:#fff"></iframe>
           <button type="submit">Save template</button>
         </form>
       </div>
@@ -419,6 +429,11 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
       var toInput = document.getElementById('send-to');
       var subjectInput = document.getElementById('send-subject');
       var messageInput = document.getElementById('send-message');
+      var messageFormat = document.getElementById('send-message-format');
+      var sendPreview = document.getElementById('send-email-preview');
+      var bodyFormat = document.getElementById('template-body-format');
+      var templateBody = document.getElementById('template-body');
+      var templatePreview = document.getElementById('template-email-preview');
       if (!hotelSel || !tplSel || !toInput || !subjectInput || !messageInput) return;
       function fill(text, vars) {
         return String(text || '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, function (match, key) {
@@ -434,8 +449,29 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
         if (!t) return;
         var vars = hotelVars();
         subjectInput.value = fill(t.subject, vars);
-        messageInput.value = fill(t.body, vars);
+        messageFormat.value = t.format || 'text';
+        messageInput.value = t.body || '';
+        updateSendPreview();
       }
+      function updateSendPreview() {
+        if (!sendPreview) return;
+        var content = messageInput.value || '';
+        if (messageFormat.value === 'html') sendPreview.srcdoc = content;
+        else sendPreview.srcdoc = '<!doctype html><meta charset="utf-8"><body style="font:14px Arial;padding:20px;white-space:pre-wrap">' +
+          content.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;') + '</body>';
+      }
+      function updateTemplatePreview() {
+        if (!templatePreview || !templateBody || !bodyFormat) return;
+        var content = templateBody.value || '';
+        if (bodyFormat.value === 'html') templatePreview.srcdoc = content;
+        else templatePreview.srcdoc = '<!doctype html><meta charset="utf-8"><body style="font:14px Arial;padding:20px;white-space:pre-wrap">' +
+          content.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;') + '</body>';
+      }
+      messageInput.addEventListener('input', updateSendPreview);
+      messageFormat.addEventListener('change', updateSendPreview);
+      if (templateBody) templateBody.addEventListener('input', updateTemplatePreview);
+      if (bodyFormat) bodyFormat.addEventListener('change', updateTemplatePreview);
+      updateTemplatePreview();
       hotelSel.addEventListener('change', function () {
         var h = HOTELS[hotelSel.value];
         if (h && h.email) toInput.value = h.email;
@@ -518,7 +554,8 @@ router.post('/smtp/send-template', au.requireAuth('smtp.manage'), wrap(async (re
     }
     const overrides = {
       subject: String(req.body.subject || '').trim().slice(0, 200),
-      message: String(req.body.message || '').trim().slice(0, 8000)
+      message: String(req.body.message || '').slice(0, 8000),
+      messageFormat: req.body.messageFormat === 'html' ? 'html' : 'text'
     };
     await mailer.sendTemplate(name, to, vars, overrides);
     await au.writeAudit(req.auth.user, 'smtp.template_email_sent', 'email_template', name, { to: String(to || '').slice(0, 190), edited: Boolean(overrides.message) }, req.ip);
@@ -533,13 +570,18 @@ router.post('/smtp/templates/save', au.requireAuth('smtp.manage'), wrap(async (r
   const name = String(req.body.name || '').trim().toLowerCase();
   if (!/^[a-z0-9_]{2,40}$/.test(name)) return res.redirect('/smtp?error=' + encodeURIComponent('Template name must use lowercase letters, numbers and underscore.'));
   const nowIso = sec.now();
+  const bodyFormat = req.body.body_format === 'html' ? 'html' : 'text';
+  const rawBody = String(req.body.body || '').slice(0, 8000);
+  const storedBody = bodyFormat === 'html'
+    ? require('./services/mail-templates').HTML_TEMPLATE_MARKER + rawBody
+    : rawBody;
   const existing = await db.one('SELECT id FROM email_templates WHERE name = ?', [name]);
   if (existing) {
     await db.query('UPDATE email_templates SET subject = ?, body = ?, updated_at = ? WHERE id = ?',
-      [String(req.body.subject || '').slice(0, 200), String(req.body.body || '').slice(0, 8000), nowIso, existing.id]);
+      [String(req.body.subject || '').slice(0, 200), storedBody, nowIso, existing.id]);
   } else {
     await db.query('INSERT INTO email_templates (id, name, subject, body, updated_at) VALUES (?, ?, ?, ?, ?)',
-      [sec.uuid(), name, String(req.body.subject || '').slice(0, 200), String(req.body.body || '').slice(0, 8000), nowIso]);
+      [sec.uuid(), name, String(req.body.subject || '').slice(0, 200), storedBody, nowIso]);
   }
   await au.writeAudit(req.auth.user, 'smtp.template_saved', 'email_template', name, {}, req.ip);
   res.redirect('/smtp?message=' + encodeURIComponent('Email template saved.'));
