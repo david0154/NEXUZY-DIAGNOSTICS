@@ -307,6 +307,7 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
   const templates = await db.query('SELECT * FROM email_templates ORDER BY name');
   const templateInfo = {};
   for (const item of require('./services/mail-templates').templateInfo()) templateInfo[item.name] = item;
+  const emailTemplateTools = require('./services/mail-templates');
   // Welcome mails send automatically on first registration. They are not in
   // the manual send list.
   const AUTO_TEMPLATES = new Set(['welcome_pms', 'welcome_booking']);
