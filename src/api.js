@@ -5,8 +5,29 @@ const db = require('./db');
 const sec = require('./security');
 const san = require('./sanitize');
 const notifications = require('./services/notifications');
+const mailer = require('./services/mailer');
 
 const router = express.Router();
+
+function sendWelcomeMail(hotel, product, installationName, appVersion) {
+  const email = String(hotel && hotel.owner_email || '').trim();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || /^unknown@/i.test(email) || /@invalid$/i.test(email)) return;
+  const template = product === 'pms' ? 'welcome_pms' : 'welcome_booking';
+  const vars = {
+    hotel_name: hotel.name || 'Hotel',
+    hotel_code: hotel.hotel_code || '',
+    owner_name: hotel.owner_name && hotel.owner_name !== '-' ? hotel.owner_name : 'Hotel Team',
+    product: product === 'pms' ? 'Nexuzy PMS' : 'Nexuzy Booking',
+    installation_name: installationName || (product === 'pms' ? 'PMS installation' : 'Booking website'),
+    app_version: appVersion || '',
+    support_email: mailerBrandEmail()
+  };
+  return mailer.sendTemplate(template, email, vars).catch(err => {
+    console.error('welcome mail warning', err.message);
+  });
+}
+
+function mailerBrandEmail() { return 'info@nexuzy.in'; }
 
 // ---- small in-memory rate limiter (per key) ----
 const buckets = new Map();
@@ -67,8 +88,12 @@ async function verifyInstallation(req, res, next) {
       return jsonError(res, 401, 'Installation credential is not active.', 'CREDENTIAL_INACTIVE');
     }
     const installation = await db.one('SELECT * FROM installations WHERE id = ?', [h.installationId]);
-    if (!installation || installation.credential_status !== 'active') {
+    if (!installation || installation.status !== 'active' || installation.credential_status !== 'active') {
       return jsonError(res, 401, 'Installation is not active.', 'INSTALLATION_INACTIVE');
+    }
+    const hotel = await db.one('SELECT status FROM hotels WHERE id = ?', [installation.hotel_id]);
+    if (hotel && hotel.status !== 'active') {
+      return jsonError(res, 403, 'Hotel account is suspended.', 'HOTEL_SUSPENDED');
     }
     const secret = sec.decrypt(cred.secret_enc);
     if (!secret) return jsonError(res, 401, 'Credential cannot be read.', 'CREDENTIAL_ERROR');
@@ -365,6 +390,9 @@ router.post('/installations/enroll', (req, res, next) => {
 
     const installName = san.str(body.name, 160, 'name') || `${product.toUpperCase()} installation`;
     const installDomain = san.str(body.domain, 200, 'domain');
+    // Send the welcome mail only when this hotel gets its first installation of
+    // the product. Re-enrollment of an existing site must not send it again.
+    const priorInstall = await db.one('SELECT id FROM installations WHERE hotel_id = ? AND product = ?', [hotel.id, product]);
     let installationId = body.installationUuid ? String(body.installationUuid) : sec.uuid();
     if (!/^[a-f0-9-]{36}$/i.test(installationId)) throw new san.ValidationError('installationUuid must be a UUID.');
 
@@ -375,10 +403,17 @@ router.post('/installations/enroll', (req, res, next) => {
       const rows = await db.query('SELECT * FROM installations WHERE hotel_id = ? AND product = ?', [hotel.id, product]);
       const ordered = rows.slice().sort((a, b) =>
         String(b.last_heartbeat_at || b.created_at || '').localeCompare(String(a.last_heartbeat_at || a.created_at || '')));
-      let reuse = ordered.find(row => row.id === installationId && row.status !== 'suspended') || null;
+      let reuse = ordered.find(row => row.id === installationId && row.status !== 'suspended' && row.status !== 'revoked' && row.credential_status !== 'revoked') || null;
       if (!reuse) {
         reuse = ordered.find(row => sameInstallKey({ name: installName, domain: installDomain }, row)
           && row.status !== 'suspended' && row.status !== 'revoked' && row.credential_status !== 'revoked') || null;
+      }
+      if (!reuse) {
+        const blocked = ordered.find(row => row.id === installationId
+          || sameInstallKey({ name: installName, domain: installDomain }, row));
+        if (blocked && (blocked.status === 'suspended' || blocked.status === 'revoked' || blocked.credential_status === 'revoked')) {
+          return jsonError(res, 403, 'This installation is suspended or revoked. Activate it in Central before it can enroll again.', 'INSTALLATION_DISABLED');
+        }
       }
       if (reuse) {
         const keyId = `ik_${sec.randomToken(8)}`;
@@ -397,6 +432,7 @@ router.post('/installations/enroll', (req, res, next) => {
         );
         await consolidateInstallations({ ...reuse, name: installName, domain: installDomain }, hotel.id, product);
         await audit(null, 'installation.enrolled', 'installation', reuse.id, { product, hotelId: hotel.id, keyId, autoEnrolled: true, reused: true, ip: req.ip });
+        if (!priorInstall) void sendWelcomeMail(hotel, product, installName, san.str(body.appVersion, 40, 'appVersion'));
         return res.status(201).json({
           ok: true,
           hotelId: hotel.id,
@@ -458,6 +494,7 @@ router.post('/installations/enroll', (req, res, next) => {
       body: `${hotel.name} (${hotel.hotel_code}) registered ${installation.name}.`,
       hotelId: hotel.id, installationId: installation.id
     }).catch(() => {});
+    if (!priorInstall) void sendWelcomeMail(hotel, product, installation.name, installation.app_version);
     return res.status(201).json({
       ok: true,
       hotelId: hotel.id,
@@ -508,7 +545,7 @@ router.post('/diagnostics/events', verifyInstallation, async (req, res) => {
     if (!Array.isArray(body.events) || body.events.length === 0) throw new san.ValidationError('events must be a non-empty array.');
     if (body.events.length > 50) throw new san.ValidationError('Send at most 50 events per request.');
     const inst = req.installation;
-    let accepted = 0, duplicates = 0;
+    let accepted = 0, duplicates = 0, reopened = 0;
     for (const raw of body.events) {
       const ev = san.sanitizeEvent(raw);
       if (!ev.fingerprint) {
@@ -517,32 +554,77 @@ router.post('/diagnostics/events', verifyInstallation, async (req, res) => {
           module: ev.module, title: ev.title, stackTrace: ev.stackTrace
         });
       }
-      const id = sec.uuid();
-      try {
-        await db.query(
-          `INSERT INTO diagnostic_events (id, hotel_id, installation_id, product, app_version, category, severity, event_code, title, message, module, fingerprint, stack_trace, metadata, occurrence_count, first_seen_at, last_seen_at, status, idempotency_key, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)`,
-          [id, inst.hotel_id, inst.id, inst.product, ev.appVersion, ev.category, ev.severity, ev.errorCode, ev.title,
-            ev.message, ev.module, ev.fingerprint, ev.stackTrace, JSON.stringify(ev.metadata), ev.count,
-            ev.occurredAt, ev.occurredAt, ev.idempotencyKey, sec.now()]
-        );
-        accepted += 1;
-        if (ev.severity === 'critical') {
-          notifications.emit({
-            type: 'critical_error', severity: 'critical',
-            title: `Critical error: ${ev.title}`.slice(0, 200),
-            body: `${inst.product.toUpperCase()} installation reported a critical error.`,
-            hotelId: inst.hotel_id, installationId: inst.id,
-            dedupeKey: `critical:${inst.id}:${ev.fingerprint}`
-          }).catch(() => {});
+      const nowIso = sec.now();
+      // Reject a repeated delivery of the same event before it changes counts.
+      if (ev.idempotencyKey) {
+        try {
+          await db.query(
+            'INSERT INTO telemetry_idempotency (installation_id, idempotency_key, created_at) VALUES (?, ?, ?)',
+            [inst.id, ev.idempotencyKey, nowIso]
+          );
+        } catch (err) {
+          if (isDuplicateError(err)) { duplicates += 1; continue; }
+          throw err;
         }
-      } catch (err) {
-        if (isDuplicateError(err)) { duplicates += 1; continue; }
-        throw err;
+      }
+      const existing = await db.one(
+        'SELECT * FROM diagnostic_events WHERE installation_id = ? AND fingerprint = ? ORDER BY created_at ASC LIMIT 1',
+        [inst.id, ev.fingerprint]
+      );
+      if (existing) {
+        const occur = ev.occurredAt || nowIso;
+        const firstSeen = existing.first_seen_at && existing.first_seen_at <= occur ? existing.first_seen_at : occur;
+        const lastSeen = existing.last_seen_at && existing.last_seen_at >= occur ? existing.last_seen_at : occur;
+        const wasResolved = ['resolved', 'false_positive'].includes(String(existing.status || ''));
+        const nextStatus = wasResolved ? 'new' : existing.status;
+        await db.query(
+          `UPDATE diagnostic_events SET occurrence_count = occurrence_count + ?, first_seen_at = ?, last_seen_at = ?,
+             app_version = COALESCE(?, app_version), severity = ?, category = COALESCE(?, category),
+             event_code = COALESCE(?, event_code), title = ?, message = COALESCE(?, message),
+             module = COALESCE(?, module), stack_trace = COALESCE(?, stack_trace),
+             status = ?, resolved_at = ?, resolved_by = ? WHERE id = ?`,
+          [ev.count, firstSeen, lastSeen, ev.appVersion || null, ev.severity, ev.category || null,
+            ev.errorCode || null, ev.title, ev.message || null, ev.module || null, ev.stackTrace || null,
+            nextStatus, wasResolved ? null : (existing.resolved_at || null), wasResolved ? null : (existing.resolved_by || null), existing.id]
+        );
+        if (wasResolved) {
+          reopened += 1;
+          await db.query(
+            'INSERT INTO audit_logs (id, actor_id, actor_email, action, target_type, target_id, details, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [sec.uuid(), null, null, 'diagnostic_event.reopened', 'diagnostic_event', existing.id,
+              JSON.stringify({ fingerprint: ev.fingerprint, previousStatus: existing.status }), null, nowIso]
+          );
+        } else {
+          duplicates += 1;
+        }
+      } else {
+        const id = sec.uuid();
+        try {
+          await db.query(
+            `INSERT INTO diagnostic_events (id, hotel_id, installation_id, product, app_version, category, severity, event_code, title, message, module, fingerprint, stack_trace, metadata, occurrence_count, first_seen_at, last_seen_at, status, idempotency_key, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)`,
+            [id, inst.hotel_id, inst.id, inst.product, ev.appVersion, ev.category, ev.severity, ev.errorCode, ev.title,
+              ev.message, ev.module, ev.fingerprint, ev.stackTrace, JSON.stringify(ev.metadata), ev.count,
+              ev.occurredAt || nowIso, ev.occurredAt || nowIso, ev.idempotencyKey || null, nowIso]
+          );
+          accepted += 1;
+        } catch (err) {
+          if (isDuplicateError(err)) { duplicates += 1; continue; }
+          throw err;
+        }
+      }
+      if (ev.severity === 'critical') {
+        notifications.emit({
+          type: 'critical_error', severity: 'critical',
+          title: `Critical error: ${ev.title}`.slice(0, 200),
+          body: `${inst.product.toUpperCase()} installation reported a critical error.`,
+          hotelId: inst.hotel_id, installationId: inst.id,
+          dedupeKey: `critical:${inst.id}:${ev.fingerprint}`
+        }).catch(() => {});
       }
     }
     await db.query('UPDATE installations SET last_heartbeat_at = ?, updated_at = ? WHERE id = ?', [sec.now(), sec.now(), inst.id]);
-    return res.json({ ok: true, accepted, duplicates });
+    return res.json({ ok: true, accepted, duplicates, reopened });
   } catch (err) {
     if (err instanceof san.ValidationError) return jsonError(res, err.status, err.message, 'VALIDATION');
     console.error('events error', err.message);
@@ -557,7 +639,7 @@ router.post('/diagnostics/crashes', verifyInstallation, async (req, res) => {
     if (!Array.isArray(body.crashes) || body.crashes.length === 0) throw new san.ValidationError('crashes must be a non-empty array.');
     if (body.crashes.length > 50) throw new san.ValidationError('Send at most 50 crashes per request.');
     const inst = req.installation;
-    let accepted = 0, duplicates = 0;
+    let accepted = 0, duplicates = 0, reopened = 0;
     for (const raw of body.crashes) {
       const cr = san.sanitizeCrash(raw);
       if (!raw.fingerprint) {
@@ -567,6 +649,17 @@ router.post('/diagnostics/crashes', verifyInstallation, async (req, res) => {
         });
       }
       const nowIso = sec.now();
+      if (cr.idempotencyKey) {
+        try {
+          await db.query(
+            'INSERT INTO telemetry_idempotency (installation_id, idempotency_key, created_at) VALUES (?, ?, ?)',
+            [inst.id, cr.idempotencyKey, nowIso]
+          );
+        } catch (err) {
+          if (isDuplicateError(err)) { duplicates += 1; continue; }
+          throw err;
+        }
+      }
       const existing = await db.one(
         'SELECT * FROM crash_reports WHERE installation_id = ? AND fingerprint = ?',
         [inst.id, cr.fingerprint]
@@ -574,14 +667,28 @@ router.post('/diagnostics/crashes', verifyInstallation, async (req, res) => {
       if (existing) {
         const last = existing.last_seen_at || '';
         const occur = cr.occurredAt || nowIso;
+        const wasResolved = ['resolved', 'false_positive'].includes(String(existing.status || ''));
+        const nextStatus = wasResolved ? 'new' : existing.status;
         await db.query(
           `UPDATE crash_reports SET occurrence_count = occurrence_count + ?, first_seen_at = ?, last_seen_at = ?,
              app_version = COALESCE(?, app_version), runtime_version = COALESCE(?, runtime_version),
-             os = COALESCE(?, os), stack_trace = COALESCE(?, stack_trace) WHERE id = ?`,
+             os = COALESCE(?, os), stack_trace = COALESCE(?, stack_trace),
+             status = ?, resolved_at = ?, resolved_by = ? WHERE id = ?`,
           [cr.count, occur < existing.first_seen_at ? occur : existing.first_seen_at,
-            occur > last ? occur : last, cr.appVersion, cr.runtimeVersion, cr.os, cr.stackTrace, existing.id]
+            occur > last ? occur : last, cr.appVersion || null, cr.runtimeVersion || null,
+            cr.os || null, cr.stackTrace || null, nextStatus,
+            wasResolved ? null : (existing.resolved_at || null), wasResolved ? null : (existing.resolved_by || null), existing.id]
         );
-        duplicates += 1;
+        if (wasResolved) {
+          reopened += 1;
+          await db.query(
+            'INSERT INTO audit_logs (id, actor_id, actor_email, action, target_type, target_id, details, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [sec.uuid(), null, null, 'crash_group.reopened', 'crash_fingerprint', cr.fingerprint,
+              JSON.stringify({ previousStatus: existing.status }), null, nowIso]
+          );
+        } else {
+          duplicates += 1;
+        }
       } else {
         try {
           await db.query(
@@ -589,7 +696,7 @@ router.post('/diagnostics/crashes', verifyInstallation, async (req, res) => {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)`,
             [sec.uuid(), inst.hotel_id, inst.id, inst.product, cr.appVersion, cr.runtimeVersion, cr.os, cr.module,
               cr.errorTitle, cr.errorCode, cr.fingerprint, cr.stackTrace, JSON.stringify(cr.metadata), cr.count,
-              cr.occurredAt, cr.occurredAt, cr.idempotencyKey, nowIso]
+              cr.occurredAt || nowIso, cr.occurredAt || nowIso, cr.idempotencyKey || null, nowIso]
           );
           accepted += 1;
         } catch (err) {
@@ -606,7 +713,7 @@ router.post('/diagnostics/crashes', verifyInstallation, async (req, res) => {
       }).catch(() => {});
     }
     await db.query('UPDATE installations SET last_heartbeat_at = ?, updated_at = ? WHERE id = ?', [sec.now(), sec.now(), inst.id]);
-    return res.json({ ok: true, accepted, grouped: duplicates });
+    return res.json({ ok: true, accepted, grouped: duplicates, reopened });
   } catch (err) {
     if (err instanceof san.ValidationError) return jsonError(res, err.status, err.message, 'VALIDATION');
     console.error('crashes error', err.message);

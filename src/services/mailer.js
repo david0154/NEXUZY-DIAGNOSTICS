@@ -1,7 +1,9 @@
+const fs = require('fs');
 const nodemailer = require('nodemailer');
 const config = require('../config');
 const db = require('../db');
 const sec = require('../security');
+const templates = require('./mail-templates');
 
 async function getSettings() {
   let row = null;
@@ -62,21 +64,55 @@ async function logEmail(to, template, subject, status, error) {
   } catch (err) { /* ignore */ }
 }
 
-async function sendMail({ to, subject, text, template }) {
+function logoAttachment() {
+  try {
+    if (fs.existsSync(templates.LOGO_PATH)) {
+      return [{ filename: 'logo.png', path: templates.LOGO_PATH, cid: templates.BRAND.logoCid }];
+    }
+  } catch (err) { /* ignore */ }
+  return [];
+}
+
+async function sendMail({ to, subject, text, html, template }) {
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(to || ''))) {
     throw new Error('A valid recipient email is required.');
   }
   const settings = await getSettings();
   const transport = buildTransport(settings);
   const from = settings.senderName ? `"${settings.senderName.replace(/"/g, '')}" <${settings.senderEmail}>` : settings.senderEmail;
+  const safeSubject = String(subject || '').slice(0, 200);
+  const plain = String(text || '');
+  // Every mail uses the designed Nexuzy layout. A template can pass ready HTML;
+  // manual mail is wrapped in the same branded layout.
+  const htmlBody = html || templates.renderEmail({ heading: safeSubject, text: plain });
   try {
-    await transport.sendMail({ from, to, subject: String(subject || '').slice(0, 200), text: String(text || '') });
-    await logEmail(to, template || 'manual', subject, 'sent', null);
+    const attachments = htmlBody.includes(`cid:${templates.BRAND.logoCid}`) ? logoAttachment() : [];
+    await transport.sendMail({
+      from,
+      to,
+      subject: safeSubject,
+      text: plain,
+      html: htmlBody,
+      attachments
+    });
+    await logEmail(to, template || 'manual', safeSubject, 'sent', null);
     return true;
   } catch (err) {
-    await logEmail(to, template || 'manual', subject, 'failed', err.message);
+    await logEmail(to, template || 'manual', safeSubject, 'failed', err.message);
     throw err;
   }
+}
+
+async function sendTemplate(name, to, vars = {}) {
+  const template = await db.one('SELECT * FROM email_templates WHERE name = ?', [name]);
+  if (!template) throw new Error(`Email template "${name}" was not found.`);
+  const rendered = templates.renderTemplate(template, vars);
+  await sendMail({ to, subject: rendered.subject, text: rendered.text, html: rendered.html, template: template.name });
+  return rendered;
+}
+
+async function seedTemplates() {
+  await templates.seedTemplates();
 }
 
 async function testConnection() {
@@ -93,9 +129,10 @@ async function sendCriticalNotification(item) {
     // Send to active super administrators only. No raw telemetry leaves in email.
     const admins = await db.query("SELECT email FROM admin_users WHERE role = 'super_admin' AND status = 'active'");
     const recipients = admins.map(a => a.email).filter(email => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email));
-    if (item.hotelId && item.type === 'security_event') {
-      const hotel = await db.one('SELECT owner_email FROM hotels WHERE id = ?', [item.hotelId]);
-      if (hotel && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(hotel.owner_email || '') && !/invalid$/.test(hotel.owner_email)) {
+    let hotel = null;
+    if (item.hotelId) {
+      hotel = await db.one('SELECT name, owner_email FROM hotels WHERE id = ?', [item.hotelId]);
+      if (item.type === 'security_event' && hotel && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(hotel.owner_email || '') && !/invalid$/.test(hotel.owner_email)) {
         recipients.push(hotel.owner_email);
       }
     }
@@ -112,4 +149,4 @@ async function sendCriticalNotification(item) {
   }
 }
 
-module.exports = { getSettings, saveSettings, sendMail, testConnection, sendCriticalNotification };
+module.exports = { getSettings, saveSettings, sendMail, sendTemplate, seedTemplates, testConnection, sendCriticalNotification };

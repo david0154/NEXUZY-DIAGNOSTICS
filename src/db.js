@@ -89,6 +89,22 @@ async function init() {
       for (const statement of statements) {
         await query(statement);
       }
+      // Additive upgrades for databases created before resolution tracking.
+      // A fresh database already has these columns from SCHEMA, so duplicate
+      // column errors are expected and ignored.
+      const upgrades = [
+        'ALTER TABLE diagnostic_events ADD COLUMN resolved_at TEXT',
+        'ALTER TABLE diagnostic_events ADD COLUMN resolved_by TEXT',
+        'ALTER TABLE crash_reports ADD COLUMN resolved_at TEXT',
+        'ALTER TABLE crash_reports ADD COLUMN resolved_by TEXT'
+      ];
+      for (const statement of upgrades) {
+        try {
+          await query(statement);
+        } catch (err) {
+          if (!/already exists|duplicate column/i.test(String(err && err.message || ''))) throw err;
+        }
+      }
     })();
   }
   return ready;

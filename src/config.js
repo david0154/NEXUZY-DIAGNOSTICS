@@ -109,6 +109,6 @@ const config = {
     model: env.AI_MODEL || 'gpt-4o-mini',
     timeoutMs: Number(env.AI_TIMEOUT_MS || 30000)
   },
-  version: '1.0.0'
+  version: '1.0.2'
 };
 module.exports = config;

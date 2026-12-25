@@ -127,6 +127,8 @@ CREATE TABLE IF NOT EXISTS diagnostic_events (
   first_seen_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'new',
+  resolved_at TEXT,
+  resolved_by TEXT,
   idempotency_key TEXT,
   created_at TEXT NOT NULL
 );
@@ -151,10 +153,18 @@ CREATE TABLE IF NOT EXISTS crash_reports (
   first_seen_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'new',
+  resolved_at TEXT,
+  resolved_by TEXT,
   idempotency_key TEXT,
   created_at TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_crash_idem ON crash_reports (installation_id, idempotency_key);
+CREATE TABLE IF NOT EXISTS telemetry_idempotency (
+  installation_id TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (installation_id, idempotency_key)
+);
 CREATE INDEX IF NOT EXISTS idx_crash_fp ON crash_reports (fingerprint);
 CREATE TABLE IF NOT EXISTS security_events (
   id TEXT PRIMARY KEY,

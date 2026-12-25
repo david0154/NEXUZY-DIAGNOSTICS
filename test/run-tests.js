@@ -472,6 +472,65 @@ async function main() {
   assert.notStrictEqual(bookingRow.fingerprint, fp, 'PMS and Booking crashes do not merge');
   pass('identical crashes are grouped by fingerprint; occurrence, hotel and installation counts are correct');
 
+  // ---------- 8b. Issue resolution, history and recurrence ----------
+  const recurTitle = 'Resolve test event 77';
+  const recurFp = 'a'.repeat(32);
+  const recurEvent = { title: recurTitle, severity: 'medium', message: 'Test recurrence', module: 'test-module', category: 'application', eventType: 'application', eventCode: 'RESOLVE_77', fingerprint: recurFp, idempotencyKey: 'resolve-test-1' };
+  const ev1 = await signedPost(pms, '/api/v1/diagnostics/events', { events: [recurEvent] });
+  assert.strictEqual(ev1.status, 200, JSON.stringify(ev1.data));
+  const evRow = await db.one('SELECT * FROM diagnostic_events WHERE fingerprint = ? AND installation_id = ?', [recurFp, pms.installationId]);
+  assert.ok(evRow, 'test issue is stored');
+  const beforePage = await admin.get('/diagnostics');
+  assert.ok(beforePage.text.includes(recurTitle), 'active issue shows in the default Active view');
+  const diagCsrf = csrfFrom(beforePage.text);
+  const resolveRes = await admin.post(`/diagnostics/${evRow.id}/status`, { _csrf: diagCsrf, status: 'resolved', view: 'active' });
+  assert.strictEqual(resolveRes.status, 302);
+  const resolvedRow = await db.one('SELECT * FROM diagnostic_events WHERE id = ?', [evRow.id]);
+  assert.strictEqual(resolvedRow.status, 'resolved');
+  assert.ok(resolvedRow.resolved_at && resolvedRow.resolved_by, 'resolution time and administrator are stored');
+  const activePage = await admin.get('/diagnostics');
+  assert.ok(!activePage.text.includes(recurTitle), 'resolved issue is removed from the Active view');
+  const resolvedPage = await admin.get('/diagnostics?view=resolved');
+  assert.ok(resolvedPage.text.includes(recurTitle) && resolvedPage.text.includes('Resolved:'), 'Resolved view keeps the issue and shows who resolved it');
+  const allPage = await admin.get('/diagnostics?view=all');
+  assert.ok(allPage.text.includes(recurTitle), 'All view includes the resolved issue');
+  const ajaxResolve = await admin.post(`/diagnostics/${evRow.id}/status`, { _csrf: diagCsrf, status: 'resolved', view: 'active', ajax: '1' });
+  assert.strictEqual(ajaxResolve.status, 200);
+  const ajaxData = JSON.parse(ajaxResolve.text);
+  assert.ok(ajaxData.ok && ajaxData.status === 'resolved' && ajaxData.counts && typeof ajaxData.counts.active === 'number', 'status update returns JSON with fresh dashboard counts');
+  const dupEvent = await signedPost(pms, '/api/v1/diagnostics/events', { events: [recurEvent] });
+  assert.strictEqual(dupEvent.status, 200);
+  const afterDup = await db.one('SELECT * FROM diagnostic_events WHERE id = ?', [evRow.id]);
+  assert.strictEqual(Number(afterDup.occurrence_count), Number(resolvedRow.occurrence_count), 'duplicate delivery does not change counts');
+  assert.strictEqual(afterDup.status, 'resolved');
+  const recur = await signedPost(pms, '/api/v1/diagnostics/events', { events: [{ ...recurEvent, idempotencyKey: 'resolve-test-2', occurredAt: sec.now() }] });
+  assert.strictEqual(recur.status, 200);
+  const reopened = await db.one('SELECT * FROM diagnostic_events WHERE id = ?', [evRow.id]);
+  assert.strictEqual(reopened.status, 'new', 'recurring error reopens the resolved issue');
+  assert.strictEqual(reopened.resolved_at, null);
+  assert.strictEqual(reopened.resolved_by, null);
+  assert.strictEqual(Number(reopened.occurrence_count), Number(resolvedRow.occurrence_count) + 1);
+  const activeAgain = await admin.get('/diagnostics');
+  assert.ok(activeAgain.text.includes(recurTitle), 'reopened issue shows in the Active view again');
+  // Crash group resolution, history and recurrence.
+  const crashFp = 'b'.repeat(32);
+  await signedPost(pms, '/api/v1/diagnostics/crashes', { crashes: [{ errorTitle: 'Resolve crash recurrence 77', module: 'test', fingerprint: crashFp, idempotencyKey: 'crash-resolve-1' }] });
+  const crashBefore = await admin.get('/crashes');
+  assert.ok(crashBefore.text.includes('Resolve crash recurrence 77'), 'active crash group shows in the default Active view');
+  const crashDetail = await admin.get(`/crashes/${crashFp}`);
+  assert.strictEqual(crashDetail.status, 200);
+  const crashResolveRes = await admin.post('/crashes/status', { _csrf: csrfFrom(crashDetail.text), fingerprint: crashFp, status: 'resolved', ajax: '1' });
+  assert.strictEqual(crashResolveRes.status, 200);
+  const crashResolveData = JSON.parse(crashResolveRes.text);
+  assert.ok(crashResolveData.ok && crashResolveData.status === 'resolved' && crashResolveData.resolved_at && crashResolveData.resolved_by);
+  assert.ok(!(await admin.get('/crashes')).text.includes('Resolve crash recurrence 77'), 'resolved crash group leaves the Active view');
+  assert.ok((await admin.get('/crashes?view=resolved')).text.includes('Resolve crash recurrence 77'), 'resolved crash group stays in history');
+  await signedPost(pms, '/api/v1/diagnostics/crashes', { crashes: [{ errorTitle: 'Resolve crash recurrence 77', module: 'test', fingerprint: crashFp, idempotencyKey: 'crash-resolve-2' }] });
+  const crashRow = await db.one('SELECT * FROM crash_reports WHERE fingerprint = ? AND installation_id = ?', [crashFp, pms.installationId]);
+  assert.strictEqual(crashRow.status, 'new', 'recurring crash reopens the resolved crash group');
+  assert.strictEqual(crashRow.resolved_at, null);
+  pass('resolved issues leave the active list, stay in history and reopen on recurrence');
+
   // ---------- 9. Other telemetry endpoints ----------
   const secRes = await signedPost(pms, '/api/v1/security/events', {
     events: [{ category: 'authentication', severity: 'high', title: 'Repeated failed staff login', detail: '5 failed attempts in 2 minutes', count: 5 }]
@@ -525,6 +584,33 @@ async function main() {
   assert.strictEqual(stillOk.status, 200, 'other installation still works');
   pass('revoking one installation does not affect another');
 
+  // Suspended and revoked installations must work again after Activate.
+  const instPage2 = await admin.get('/installations');
+  assert.ok(instPage2.text.includes('>Activate<'), 'revoked installation shows an Activate button');
+  const suspendRes = await admin.post(`/installations/${pms.installationId}/status`, { _csrf: csrfFrom(instPage2.text), status: 'suspended' });
+  assert.strictEqual(suspendRes.status, 302);
+  const suspendedHb = await signedPost(pms, '/api/v1/installations/heartbeat', { appVersion: '1.4.0' });
+  assert.strictEqual(suspendedHb.status, 401, 'suspended installation is rejected');
+  const suspendedInst = await db.one('SELECT status, credential_status FROM installations WHERE id = ?', [pms.installationId]);
+  assert.strictEqual(suspendedInst.status, 'suspended');
+  assert.strictEqual(suspendedInst.credential_status, 'suspended');
+  const activateSuspended = await admin.post(`/installations/${pms.installationId}/status`, { _csrf: csrfFrom(instPage2.text), status: 'active' });
+  assert.strictEqual(activateSuspended.status, 302);
+  const activeAgainHb = await signedPost(pms, '/api/v1/installations/heartbeat', { appVersion: '1.4.0' });
+  assert.strictEqual(activeAgainHb.status, 200, 'reactivated installation accepts signed requests again');
+  const activeEvent = await signedPost(pms, '/api/v1/diagnostics/events', {
+    events: [{ eventType: 'application', category: 'test', severity: 'low', title: 'After reactivation', fingerprint: 'b'.repeat(64) }]
+  });
+  assert.strictEqual(activeEvent.status, 200, 'reactivated installation sends diagnostics again');
+  const activateRevoked = await admin.post(`/installations/${pms2.installationId}/status`, { _csrf: csrfFrom(instPage2.text), status: 'active' });
+  assert.strictEqual(activateRevoked.status, 302);
+  const revokedActiveHb = await signedPost(pms2, '/api/v1/installations/heartbeat', { appVersion: '1.4.0' });
+  assert.strictEqual(revokedActiveHb.status, 200, 'revoked installation accepts signed requests after Activate');
+  const reactivatedInst = await db.one('SELECT status, credential_status FROM installations WHERE id = ?', [pms2.installationId]);
+  assert.strictEqual(reactivatedInst.status, 'active');
+  assert.strictEqual(reactivatedInst.credential_status, 'active');
+  pass('suspend and revoke can be activated again without rotating the local credential');
+
   // ---------- 11. AI diagnostics with sanitized facts and usage limits ----------
   const aiSettings = await admin.get('/settings');
   const aiSave = await admin.post('/settings/ai', {
@@ -565,7 +651,40 @@ async function main() {
   assert.ok(smtpMessages.length >= 1, 'mock SMTP received the message');
   const emailLog = await db.one("SELECT * FROM email_logs WHERE status = 'sent' ORDER BY created_at DESC LIMIT 1");
   assert.ok(emailLog && emailLog.subject === 'Diagnostics test');
-  pass('SMTP settings are encrypted, tested and delivery is logged');
+  const beforeTemplate = smtpMessages.length;
+  const tplSend = await admin.post('/smtp/send-template', {
+    _csrf: csrfFrom(smtpPage.text), template: 'festival_wishes', to: 'owner@example.com',
+    vars: 'hotel_name=Hotel Raj\nowner_name=Raj\nfestival=Diwali'
+  });
+  assert.ok(tplSend.location.includes('message='), 'template send succeeds: ' + tplSend.location);
+  assert.ok(smtpMessages.length > beforeTemplate, 'mock SMTP received the template mail');
+  const tplRaw = smtpMessages.slice(beforeTemplate).join('\n');
+  assert.ok(tplRaw.includes('nexuzy-logo') && tplRaw.includes('info@nexuzy.in'), 'template mail carries the logo and company footer');
+  const tplLog = await db.one("SELECT * FROM email_logs WHERE template = 'festival_wishes' ORDER BY created_at DESC LIMIT 1");
+  assert.ok(tplLog && tplLog.status === 'sent');
+  const logoRes = await fetch(serverBase + '/logo.png');
+  assert.strictEqual(logoRes.status, 200);
+  const iconRes = await fetch(serverBase + '/icon.ico');
+  assert.strictEqual(iconRes.status, 200);
+  // First PMS registration for a new hotel sends the welcome mail automatically.
+  const welcomeEnroll = await fetch(serverBase + '/api/v1/installations/enroll', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      hotelCode: 'AUTO-WEL-1', hotelName: 'Welcome Hotel', hotelEmail: 'welcome@example.com', ownerName: 'Asha',
+      product: 'pms', name: 'Welcome PMS', appVersion: '1.4.2'
+    })
+  });
+  assert.strictEqual(welcomeEnroll.status, 201, await welcomeEnroll.clone().text());
+  let welcomeLog = null;
+  for (let i = 0; i < 40 && !welcomeLog; i += 1) {
+    await new Promise(r => setTimeout(r, 50));
+    welcomeLog = await db.one("SELECT * FROM email_logs WHERE template = 'welcome_pms' ORDER BY created_at DESC LIMIT 1");
+  }
+  assert.ok(welcomeLog && welcomeLog.status === 'sent', 'welcome mail is sent automatically');
+  assert.strictEqual(welcomeLog.to_email, 'welcome@example.com');
+  const seededNames = (await db.query('SELECT name FROM email_templates')).map(t => t.name);
+  assert.ok(seededNames.includes('welcome_booking') && seededNames.includes('festival_wishes'), 'designed templates are seeded');
+  pass('SMTP settings are encrypted, tested; designed templates, logo, icon and automatic welcome mail work');
 
   // ---------- 13. Developer workspace, priority, tracking and exports ----------
   const devPage = await admin.get('/developer');

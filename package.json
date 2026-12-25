@@ -1,6 +1,6 @@
 {
   "name": "nexuzy-central-diagnostics",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "private": true,
   "description": "Nexuzy Central Diagnostics, Security Intelligence and Developer Analytics platform",
   "main": "src/server.js",

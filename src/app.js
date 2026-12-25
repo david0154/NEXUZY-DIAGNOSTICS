@@ -1,26 +1,16 @@
 const express = require('express');
 const config = require('./config');
 const db = require('./db');
+const path = require('path');
 const sec = require('./security');
-
-const DEFAULT_TEMPLATES = [
-  ['critical_alert', 'Critical diagnostic alert', 'A critical diagnostic event was reported. Open the central dashboard for sanitized details.'],
-  ['security_advisory', 'Nexuzy security advisory', 'A security advisory has been published. Review the Security Intelligence page for affected products and recommended actions.'],
-  ['hotel_notification', 'Nexuzy diagnostics notice', 'There is a new diagnostic notice for your hotel. Sign in to the central dashboard or contact support.']
-];
+const mailer = require('./services/mailer');
 
 let startupPromise = null;
 function initializeDatabase() {
   if (!startupPromise) {
     startupPromise = (async () => {
       await db.init();
-      for (const [name, subject, body] of DEFAULT_TEMPLATES) {
-        const existing = await db.one('SELECT id FROM email_templates WHERE name = ?', [name]);
-        if (!existing) {
-          await db.query('INSERT INTO email_templates (id, name, subject, body, updated_at) VALUES (?, ?, ?, ?, ?)',
-            [sec.uuid(), name, subject, body, sec.now()]);
-        }
-      }
+      await mailer.seedTemplates();
     })().catch(err => {
       startupPromise = null;
       throw err;
@@ -64,6 +54,19 @@ function createApp() {
   });
 
   app.get('/', (req, res) => res.redirect('/dashboard'));
+
+  // Brand logo and favicon for the dashboard and login pages.
+  const brandDir = path.join(__dirname, '..');
+  const sendBrand = (file, type) => (req, res) => {
+    res.setHeader('Content-Type', type);
+    res.setHeader('Cache-Control', 'public, max-age=604800');
+    res.sendFile(path.join(brandDir, file), (err) => {
+      if (err && !res.headersSent) res.status(404).end();
+    });
+  };
+  app.get('/logo.png', sendBrand('logo.png', 'image/png'));
+  app.get('/icon.ico', sendBrand('icon.ico', 'image/x-icon'));
+  app.get('/favicon.ico', sendBrand('icon.ico', 'image/x-icon'));
 
   // Device API. Must be mounted before HTML routers so JSON errors stay JSON.
   app.use('/api/v1', apiRouter);

@@ -301,6 +301,8 @@ router.post('/ai-diagnostics/run', au.requireAuth('ai.run'), wrap(async (req, re
 router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
   const settings = await mailer.getSettings();
   const templates = await db.query('SELECT * FROM email_templates ORDER BY name');
+  const templateInfo = {};
+  for (const item of require('./services/mail-templates').templateInfo()) templateInfo[item.name] = item;
   const logs = await db.query('SELECT * FROM email_logs ORDER BY created_at DESC LIMIT 50');
   const body = `
     <h1>SMTP Manager</h1>
@@ -321,7 +323,19 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
       <form class="inline" method="post" action="/smtp/test">${csrf(req.auth)}<button class="secondary" type="submit">Test SMTP connection</button></form>
     </div>
     <div class="two">
-      <div class="panel"><h2 style="margin-top:0">Send manual email</h2>
+      <div class="panel"><h2 style="margin-top:0">Send a designed email</h2>
+        <form method="post" action="/smtp/send-template">${csrf(req.auth)}
+          <label>Template</label>
+          <select name="template" required>
+            ${templates.map(t => `<option value="${e(t.name)}">${e(t.name)} — ${e(t.subject)}</option>`).join('')}
+          </select>
+          <label>To</label><input type="email" name="to" required>
+          <label>Variables (one key=value per line, optional)</label>
+          <textarea name="vars" placeholder="hotel_name=Hotel Raj&#10;owner_name=Raj&#10;festival=Diwali"></textarea>
+          <button type="submit">Send template</button>
+        </form>
+        <p class="small muted">Missing variables use sample data. Every template uses the Nexuzy logo, layout and company footer.</p>
+        <h2>Send manual email</h2>
         <form method="post" action="/smtp/send">${csrf(req.auth)}
           <label>To</label><input type="email" name="to" required>
           <label>Subject</label><input name="subject" required maxlength="200">
@@ -330,13 +344,13 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
         </form>
       </div>
       <div class="panel"><h2 style="margin-top:0">Email templates</h2>
-        <table><tr><th>Name</th><th>Subject</th></tr>
-        ${templates.map(t => `<tr><td>${e(t.name)}</td><td>${e(t.subject)}</td></tr>`).join('') || '<tr><td colspan="2" class="muted">No templates yet.</td></tr>'}
+        <table><tr><th>Name</th><th>Subject</th><th>Use</th></tr>
+        ${templates.map(t => `<tr><td>${e(t.name)}</td><td>${e(t.subject)}</td><td class="small muted">${e((templateInfo[t.name] || {}).description || '')}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">No templates yet.</td></tr>'}
         </table>
         <form method="post" action="/smtp/templates/save">${csrf(req.auth)}
           <label>Template name</label><input name="name" required pattern="[a-z0-9_]{2,40}" placeholder="security_advisory">
           <label>Subject</label><input name="subject" required maxlength="200">
-          <label>Body</label><textarea name="body" required></textarea>
+          <label>Body (plain text with {{variables}})</label><textarea name="body" required></textarea>
           <button type="submit">Save template</button>
         </form>
       </div>
@@ -377,6 +391,25 @@ router.post('/smtp/send', au.requireAuth('smtp.manage'), wrap(async (req, res) =
     await mailer.sendMail({ to: req.body.to, subject: req.body.subject, text: req.body.text, template: 'manual' });
     await au.writeAudit(req.auth.user, 'smtp.manual_email_sent', 'email', null, { to: String(req.body.to || '').slice(0, 190) }, req.ip);
     res.redirect('/smtp?message=' + encodeURIComponent('Email sent.'));
+  } catch (err) {
+    res.redirect('/smtp?error=' + encodeURIComponent(`Email was not sent: ${err.message}`));
+  }
+}));
+
+router.post('/smtp/send-template', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
+  if (!csrfOk(req, res, '/smtp')) return;
+  try {
+    const vars = {};
+    for (const line of String(req.body.vars || '').split(/\r?\n/)) {
+      const idx = line.indexOf('=');
+      if (idx < 1) continue;
+      const key = line.slice(0, idx).trim();
+      if (/^[a-zA-Z0-9_]+$/.test(key)) vars[key] = line.slice(idx + 1).trim();
+    }
+    const name = String(req.body.template || '').trim();
+    await mailer.sendTemplate(name, req.body.to, vars);
+    await au.writeAudit(req.auth.user, 'smtp.template_email_sent', 'email_template', name, { to: String(req.body.to || '').slice(0, 190) }, req.ip);
+    res.redirect('/smtp?message=' + encodeURIComponent('Template email sent.'));
   } catch (err) {
     res.redirect('/smtp?error=' + encodeURIComponent(`Email was not sent: ${err.message}`));
   }

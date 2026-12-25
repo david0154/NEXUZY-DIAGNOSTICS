@@ -31,6 +31,8 @@ a{color:#7dd3fc;text-decoration:none}a:hover{text-decoration:underline}
 .shell{display:flex;min-height:100vh}
 .side{width:230px;background:#0f172a;border-right:1px solid #1e293b;padding:16px 12px;flex-shrink:0}
 .brand{font-weight:700;font-size:15px;letter-spacing:.3px;margin-bottom:16px;color:#f8fafc}
+.brand-logo{display:block;width:44px;height:44px;object-fit:contain;margin-bottom:8px;border-radius:8px;background:#fff;padding:3px}
+.auth .brand-logo{margin:0 auto 8px;width:64px;height:64px}.auth .brand{text-align:center}
 .brand span{display:block;font-weight:400;font-size:11px;color:#94a3b8;margin-top:3px}
 .side a{display:block;padding:8px 10px;border-radius:6px;color:#cbd5e1;margin-bottom:2px;font-size:13px}
 .side a.active,.side a:hover{background:#1e293b;color:#fff;text-decoration:none}
@@ -95,7 +97,7 @@ function layout({ title, auth: authObj, active, body, formTokenValue }) {
   const nav = user ? NAV.filter(([, , perm]) => auth.can(user.role, perm)).map(([href, label]) =>
     `<a href="${href}" class="${active === href ? 'active' : ''}">${e(label)}</a>`).join('') : '';
   const side = user ? `<aside class="side">
-    <div class="brand">Nexuzy Central<span>Diagnostics & Security</span></div>
+    <div class="brand"><img src="/logo.png" alt="Nexuzy logo" class="brand-logo">Nexuzy Central<span>Diagnostics & Security</span></div>
     ${nav}
     <div class="user">${e(user.full_name)}<br>${e(user.role.replace(/_/g, ' '))}<br>
     <form method="post" action="/logout" style="margin-top:6px">${csrf({ session: authObj.session })}<button class="secondary" style="padding:4px 8px;font-size:11px;margin-top:2px">Log out</button></form></div>
@@ -104,14 +106,14 @@ function layout({ title, auth: authObj, active, body, formTokenValue }) {
     ? '<div class="error">APP_KEY is not set and the data folder is not writable. Set APP_KEY in the service environment variables (for example in Vercel → Settings → Environment Variables). Without it, saved installation credentials cannot be read after a restart, so installations and hotel contact stay empty.</div>'
     : '';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>${e(title)} - Nexuzy Central Diagnostics</title><style>${CSS}</style></head><body>
+  <title>${e(title)} - Nexuzy Central Diagnostics</title><link rel="icon" type="image/x-icon" href="/icon.ico"><style>${CSS}</style></head><body>
   <div class="shell">${side}<main class="main">${keyWarning}${body}</main></div></body></html>`;
 }
 
 function authLayout({ title, body }) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>${e(title)} - Nexuzy Central Diagnostics</title><style>${CSS}</style></head><body>
-  <div class="auth"><div class="brand" style="margin-bottom:14px">Nexuzy Central<span>Diagnostics & Security Intelligence</span></div>${body}</div></body></html>`;
+  <title>${e(title)} - Nexuzy Central Diagnostics</title><link rel="icon" type="image/x-icon" href="/icon.ico"><style>${CSS}</style></head><body>
+  <div class="auth"><div class="brand" style="margin-bottom:14px"><img src="/logo.png" alt="Nexuzy logo" class="brand-logo">Nexuzy Central<span>Diagnostics & Security Intelligence</span></div>${body}</div></body></html>`;
 }
 
 module.exports = { e, layout, authLayout, badge, csrf, flash, NAV };

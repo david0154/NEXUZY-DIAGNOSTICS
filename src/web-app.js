@@ -65,15 +65,21 @@ router.get('/dashboard', au.requireAuth('dashboard.view'), wrap(async (req, res)
   const booking = installations.filter(i => i.product === 'booking').length;
   const online = installations.filter(isOnline).length;
   const counts = { critical: 0, high: 0 };
+  let activeEvents = 0;
+  let resolvedEvents = 0;
   for (const row of evCounts) {
-    if (row.status !== 'resolved' && row.status !== 'false_positive' && (row.severity === 'critical' || row.severity === 'high')) {
-      counts[row.severity] += Number(row.n || 0);
+    const n = Number(row.n || 0);
+    const resolved = row.status === 'resolved' || row.status === 'false_positive';
+    if (resolved) resolvedEvents += n;
+    else {
+      activeEvents += n;
+      if (row.severity === 'critical' || row.severity === 'high') counts[row.severity] += n;
     }
   }
   const crashGroups = await db.query(
     `SELECT fingerprint, MAX(error_title) AS title, MAX(product) AS product, SUM(occurrence_count) AS occurrences,
             COUNT(DISTINCT hotel_id) AS hotels, COUNT(DISTINCT installation_id) AS installations, MAX(last_seen_at) AS last_seen
-     FROM crash_reports GROUP BY fingerprint ORDER BY occurrences DESC LIMIT 6`
+     FROM crash_reports WHERE status NOT IN ('resolved','false_positive') GROUP BY fingerprint ORDER BY occurrences DESC LIMIT 6`
   );
   // One placeholder only: PostgreSQL requires the GROUP BY expression to match
   // the selected expression exactly. Two placeholders become $1 and $2, which
@@ -84,10 +90,11 @@ router.get('/dashboard', au.requireAuth('dashboard.view'), wrap(async (req, res)
      ) v GROUP BY product, version ORDER BY product, version`,
     ['unknown']
   );
-  const latest = await db.query('SELECT * FROM diagnostic_events ORDER BY created_at DESC LIMIT 8');
+  const latest = await db.query("SELECT * FROM diagnostic_events WHERE status NOT IN ('resolved','false_positive') ORDER BY created_at DESC LIMIT 8");
   const cards = [
     [hotels.n, 'Total hotels'], [totalInst, 'Installations'], [pms, 'PMS installations'],
     [booking, 'Website installations'], [online, 'Online (15 min)'], [totalInst - online, 'Offline'],
+    [activeEvents, 'Active issues'], [resolvedEvents, 'Resolved issues'],
     [counts.critical, 'Critical errors'], [counts.high, 'High-severity errors'],
     [openFindings.n, 'Open security findings'], [notifCount.n, 'Open notifications']
   ].map(([n, l]) => `<div class="card"><div class="n">${e(n)}</div><div class="l">${e(l)}</div></div>`).join('');
@@ -252,8 +259,10 @@ router.get('/installations', au.requireAuth('installations.view'), wrap(async (r
       <td class="small">${e(i.last_heartbeat_at || 'never')}<div>${badge(isOnline(i) ? 'online' : 'offline')}</div></td>
       <td>${badge(i.credential_status)}</td><td>${badge(i.status)}</td>
       ${manage ? `<td>
-        <form class="inline" method="post" action="/installations/${e(i.id)}/status">${csrf(req.auth)}<input type="hidden" name="status" value="${i.status === 'suspended' ? 'active' : 'suspended'}"><button class="secondary" style="margin:0;padding:4px 8px;font-size:11px">${i.status === 'suspended' ? 'Activate' : 'Suspend'}</button></form>
-        ${i.status !== 'revoked' ? `<form class="inline" method="post" action="/installations/${e(i.id)}/revoke" onsubmit="return confirm('Revoke this installation? Its credential stops working immediately.')">${csrf(req.auth)}<button class="danger" style="margin:0;padding:4px 8px;font-size:11px">Revoke</button></form>` : ''}
+        ${i.status === 'active' && i.credential_status === 'active'
+          ? `<form class="inline" method="post" action="/installations/${e(i.id)}/status">${csrf(req.auth)}<input type="hidden" name="status" value="suspended"><button class="secondary" style="margin:0;padding:4px 8px;font-size:11px">Suspend</button></form>`
+          : `<form class="inline" method="post" action="/installations/${e(i.id)}/status">${csrf(req.auth)}<input type="hidden" name="status" value="active"><button class="secondary" style="margin:0;padding:4px 8px;font-size:11px">Activate</button></form>`}
+        ${i.status !== 'revoked' || i.credential_status !== 'revoked' ? `<form class="inline" method="post" action="/installations/${e(i.id)}/revoke" onsubmit="return confirm('Revoke this installation? Its credential stops working immediately.')">${csrf(req.auth)}<button class="danger" style="margin:0;padding:4px 8px;font-size:11px">Revoke</button></form>` : ''}
       </td>` : ''}
     </tr>`).join('') || `<tr><td colspan="${manage ? 9 : 8}" class="muted">No installations registered yet.</td></tr>`}
     </table>`;
@@ -265,9 +274,29 @@ router.post('/installations/:id/status', au.requireAuth('installations.manage'),
   const status = ['active', 'suspended'].includes(req.body.status) ? req.body.status : null;
   const inst = await db.one('SELECT * FROM installations WHERE id = ?', [req.params.id]);
   if (!inst || !status) return res.redirect('/installations?error=' + encodeURIComponent('Installation or status is not valid.'));
-  await db.query('UPDATE installations SET status = ?, updated_at = ? WHERE id = ?', [status, sec.now(), inst.id]);
-  await db.query('UPDATE installation_credentials SET status = ? WHERE installation_id = ? AND status IN (?, ?)',
-    [status === 'active' ? 'active' : 'suspended', inst.id, 'active', 'suspended']);
+  const nowIso = sec.now();
+  if (status === 'active') {
+    // Reactivation must restore both the installation row and the newest
+    // credential. Revoking or suspending changed credential_status, so only
+    // changing installation.status left every signed request rejected.
+    const latest = await db.one(
+      'SELECT id FROM installation_credentials WHERE installation_id = ? ORDER BY created_at DESC LIMIT 1',
+      [inst.id]
+    );
+    if (latest) {
+      await db.query(
+        "UPDATE installation_credentials SET status = 'revoked', revoked_at = COALESCE(revoked_at, ?) WHERE installation_id = ? AND id <> ? AND status <> 'revoked'",
+        [nowIso, inst.id, latest.id]
+      );
+      await db.query("UPDATE installation_credentials SET status = 'active', revoked_at = NULL, rotated_at = NULL WHERE id = ?", [latest.id]);
+      await db.query("UPDATE installations SET status = 'active', credential_status = 'active', updated_at = ? WHERE id = ?", [nowIso, inst.id]);
+    } else {
+      await db.query("UPDATE installations SET status = 'active', credential_status = 'suspended', updated_at = ? WHERE id = ?", [nowIso, inst.id]);
+    }
+  } else {
+    await db.query("UPDATE installations SET status = 'suspended', credential_status = 'suspended', updated_at = ? WHERE id = ?", [nowIso, inst.id]);
+    await db.query("UPDATE installation_credentials SET status = 'suspended' WHERE installation_id = ? AND status = 'active'", [inst.id]);
+  }
   await au.writeAudit(req.auth.user, 'installation.status_changed', 'installation', inst.id, { status }, req.ip);
   res.redirect('/installations?message=' + encodeURIComponent(`Installation is now ${status}.`));
 }));
@@ -284,7 +313,18 @@ router.post('/installations/:id/revoke', au.requireAuth('installations.manage'),
 }));
 
 // ---------- Diagnostics ----------
-function buildDiagnosticFilter(query) {
+function diagnosticView(value) {
+  return ['active', 'resolved', 'all'].includes(value) ? value : 'active';
+}
+
+async function diagnosticCounts() {
+  const active = await db.one("SELECT COUNT(*) AS n FROM diagnostic_events WHERE status NOT IN ('resolved','false_positive')");
+  const resolved = await db.one("SELECT COUNT(*) AS n FROM diagnostic_events WHERE status IN ('resolved','false_positive')");
+  const all = await db.one('SELECT COUNT(*) AS n FROM diagnostic_events');
+  return { active: Number(active.n || 0), resolved: Number(resolved.n || 0), all: Number(all.n || 0) };
+}
+
+function buildDiagnosticFilter(query, view) {
   const where = [];
   const params = [];
   const allowed = ['hotel_id', 'installation_id', 'product', 'severity', 'category', 'status', 'from', 'to'];
@@ -298,26 +338,57 @@ function buildDiagnosticFilter(query) {
       params.push(val);
     }
   }
+  if (!(query.status && typeof query.status === 'string')) {
+    if (view === 'active') where.push("e.status NOT IN ('resolved','false_positive')");
+    else if (view === 'resolved') where.push("e.status IN ('resolved','false_positive')");
+  }
   const q = query.q && typeof query.q === 'string' ? query.q.trim() : '';
   if (q) { where.push('(e.title LIKE ? OR e.module LIKE ? OR e.error_code LIKE ?)'); params.push(`%${q}%`, `%${q}%`, `%${q}%`); }
   return { clause: where.length ? `WHERE ${where.join(' AND ')}` : '', params };
 }
 
+// First stack frame from app code, not Node internals. This is the exact file
+// and line to open for the problem.
+function errorLocation(stack) {
+  const lines = String(stack || '').split(/\r?\n/).map(s => s.trim());
+  for (const line of lines) {
+    if (!/^at\s/.test(line) || /node:|node_modules/i.test(line)) continue;
+    const m = line.match(/\(?([^()\s]+\.(?:js|ts|tsx|jsx|php):\d+(?::\d+)?)\)?$/i);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+function whereLine(stack) {
+  const location = errorLocation(stack);
+  return location ? `<div class="small">Where: <code>${e(location)}</code></div>` : '';
+}
+
 router.get('/diagnostics', au.requireAuth('diagnostics.view'), wrap(async (req, res) => {
-  const { clause, params } = buildDiagnosticFilter(req.query);
-  const events = await db.query(
-    `SELECT e.*, h.name AS hotel_name, h.hotel_code FROM diagnostic_events e LEFT JOIN hotels h ON h.id = e.hotel_id
-     ${clause} ORDER BY e.created_at DESC LIMIT 300`, params
-  );
-  const [hotels, installs] = await Promise.all([
+  const view = diagnosticView(req.query.view);
+  const { clause, params } = buildDiagnosticFilter(req.query, view);
+  const [events, counts, hotels, installs] = await Promise.all([
+    db.query(
+      `SELECT e.*, h.name AS hotel_name, h.hotel_code FROM diagnostic_events e LEFT JOIN hotels h ON h.id = e.hotel_id
+       ${clause} ORDER BY e.created_at DESC LIMIT 300`, params
+    ),
+    diagnosticCounts(),
     db.query('SELECT id, name, hotel_code FROM hotels ORDER BY name LIMIT 500'),
     db.query('SELECT id, name, hotel_id FROM installations ORDER BY created_at DESC LIMIT 500')
   ]);
   const manage = au.can(req.auth.user.role, 'diagnostics.manage');
   const q = req.query;
+  const resolvedInfo = (ev) => ev.resolved_at ? `Resolved: ${e(ev.resolved_at)}${ev.resolved_by ? ` by ${e(ev.resolved_by)}` : ''}` : '';
   const body = `
     <h1>Diagnostics</h1>
+    <div class="filters" role="tablist" aria-label="Diagnostic issue views">
+      <a class="btn ${view === 'active' ? '' : 'secondary'}" href="/diagnostics?view=active">Active Issues (<span data-count="active">${e(counts.active)}</span>)</a>
+      <a class="btn ${view === 'resolved' ? '' : 'secondary'}" href="/diagnostics?view=resolved">Resolved Issues (<span data-count="resolved">${e(counts.resolved)}</span>)</a>
+      <a class="btn ${view === 'all' ? '' : 'secondary'}" href="/diagnostics?view=all">All Issues (<span data-count="all">${e(counts.all)}</span>)</a>
+    </div>
+    <p class="small muted">${view === 'active' ? 'Active issues are unresolved and newly recurring problems. Resolved issues move to the Resolved Issues view and stay in history.' : view === 'resolved' ? 'Resolved issues stay here as history. If the same error occurs again, it is reopened as an active issue.' : 'All diagnostic issues, active and resolved.'}</p>
     <form method="get" action="/diagnostics" class="filters">
+      <input type="hidden" name="view" value="${e(view)}">
       <div><label>Hotel</label><select name="hotel_id"><option value="">All</option>${hotels.map(h => `<option value="${e(h.id)}" ${q.hotel_id === h.id ? 'selected' : ''}>${e(h.name)} (${e(h.hotel_code)})</option>`).join('')}</select></div>
       <div><label>Installation</label><select name="installation_id"><option value="">All</option>${installs.map(i => `<option value="${e(i.id)}" ${q.installation_id === i.id ? 'selected' : ''}>${e(i.name || i.id)}</option>`).join('')}</select></div>
       <div><label>Product</label><select name="product"><option value="">All</option><option value="pms" ${q.product === 'pms' ? 'selected' : ''}>PMS</option><option value="booking" ${q.product === 'booking' ? 'selected' : ''}>Booking</option></select></div>
@@ -327,41 +398,138 @@ router.get('/diagnostics', au.requireAuth('diagnostics.view'), wrap(async (req, 
       <div><label>From</label><input type="date" name="from" value="${e(q.from || '')}"></div>
       <div><label>To</label><input type="date" name="to" value="${e(q.to || '')}"></div>
       <div><label>Search</label><input name="q" value="${e(q.q || '')}"></div>
-      <button type="submit">Filter</button> <a class="btn secondary" href="/diagnostics">Reset</a>
+      <button type="submit">Filter</button> <a class="btn secondary" href="/diagnostics?view=${e(view)}">Reset</a>
     </form>
-    <table><tr><th>Last seen</th><th>Hotel / Installation</th><th>Product</th><th>Severity</th><th>Event</th><th>Module</th><th>Count</th><th>Status</th></tr>
-    ${events.map(ev => `<tr>
+    <table id="diagnostics-table"><thead><tr><th>Last seen</th><th>Hotel / Installation</th><th>Product</th><th>Severity</th><th>Event</th><th>Module</th><th>Count</th><th>Status</th></tr></thead><tbody>
+    ${events.map(ev => `<tr data-event-row="${e(ev.id)}">
       <td class="small muted">${e(ev.last_seen_at)}</td>
       <td class="small">${e(ev.hotel_name || '')}<div class="muted">${e(ev.hotel_code || '')}</div></td>
       <td>${e(String(ev.product).toUpperCase())}</td><td>${badge(ev.severity)}</td>
       <td><details><summary>${e(ev.title)}</summary>
         <div class="small" style="margin-top:4px">${e(ev.message || '')}</div>
         ${ev.error_code ? `<div class="small muted">Code: ${e(ev.error_code)}</div>` : ''}
+        ${whereLine(ev.stack_trace)}
         ${ev.stack_trace ? `<pre>${e(ev.stack_trace)}</pre>` : ''}
         <div class="small muted">Fingerprint: ${e(ev.fingerprint || '')}</div>
+        <div class="small muted">Resolved: ${ev.resolved_at ? `${e(ev.resolved_at)}${ev.resolved_by ? ` by ${e(ev.resolved_by)}` : ''}` : 'not resolved'}</div>
       </details></td>
       <td class="small">${e(ev.module || '')}</td><td>${e(ev.occurrence_count)}</td>
-      <td>${manage ? `<form method="post" action="/diagnostics/${e(ev.id)}/status">${csrf(req.auth)}${hidden({ ...q, _redirect: '1' })}<select name="status" style="max-width:130px;padding:4px">${['new', 'investigating', 'resolved', 'false_positive'].map(s => `<option ${ev.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select><button class="secondary" style="margin:4px 0 0;padding:3px 8px;font-size:11px">Save</button></form>` : badge(ev.status)}</td>
-    </tr>`).join('') || '<tr><td colspan="8" class="muted">No diagnostic events match.</td></tr>'}
-    </table>`;
+      <td>${manage ? `<form method="post" action="/diagnostics/${e(ev.id)}/status" data-status-form data-view="${e(view)}">${csrf(req.auth)}${hidden({ view })}<select name="status" style="max-width:130px;padding:4px">${['new', 'investigating', 'resolved', 'false_positive'].map(s => `<option ${ev.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select><button class="secondary" style="margin:4px 0 0;padding:3px 8px;font-size:11px">Save</button> <span class="small muted" data-status-msg></span></form>` : badge(ev.status)}<div class="small muted" data-resolved-info>${resolvedInfo(ev)}</div></td>
+    </tr>`).join('') || '<tr data-empty-row><td colspan="8" class="muted">No diagnostic events match this view.</td></tr>'}
+    </tbody></table>
+    <script>
+    (function () {
+      function setCounts(counts) {
+        if (!counts) return;
+        document.querySelectorAll('[data-count]').forEach(function (el) {
+          var key = el.getAttribute('data-count');
+          if (counts[key] !== undefined) el.textContent = String(counts[key]);
+        });
+      }
+      document.querySelectorAll('form[data-status-form]').forEach(function (form) {
+        form.addEventListener('submit', async function (event) {
+          event.preventDefault();
+          var body = new URLSearchParams(new FormData(form));
+          body.set('ajax', '1');
+          var msg = form.querySelector('[data-status-msg]');
+          if (msg) msg.textContent = 'Saving...';
+          try {
+            var res = await fetch(form.action, {
+              method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' }, body: body.toString(), credentials: 'same-origin'
+            });
+            var data = await res.json().catch(function () { return null; });
+            if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || 'Could not update the status.');
+            var resolved = data.status === 'resolved' || data.status === 'false_positive';
+            var view = form.getAttribute('data-view') || 'active';
+            var row = form.closest('tr');
+            var select = form.querySelector('select[name="status"]');
+            if (select) select.value = data.status;
+            if (resolved && (view === 'active' || view === 'all')) {
+              if (row) row.remove();
+            }
+            if (resolved) {
+              if (row) {
+                var info = row.querySelector('[data-resolved-info]');
+                if (info) info.textContent = 'Resolved: ' + data.resolved_at + (data.resolved_by ? ' by ' + data.resolved_by : '');
+                var detailInfo = row.querySelector('details .small.muted:last-child');
+                if (detailInfo && detailInfo.textContent.indexOf('Resolved:') === 0) detailInfo.textContent = 'Resolved: ' + data.resolved_at + (data.resolved_by ? ' by ' + data.resolved_by : '');
+              }
+            } else if (row) {
+              var info2 = row.querySelector('[data-resolved-info]');
+              if (info2) info2.textContent = '';
+              var detailInfo2 = row.querySelector('details .small.muted:last-child');
+              if (detailInfo2 && detailInfo2.textContent.indexOf('Resolved:') === 0) detailInfo2.textContent = 'Resolved: not resolved';
+            }
+            if (msg) msg.textContent = 'Saved.';
+            setCounts(data.counts);
+            var table = document.getElementById('diagnostics-table');
+            if (table && !table.querySelector('tr[data-event-row]')) {
+              var tbody = table.querySelector('tbody');
+              if (tbody) tbody.innerHTML = '<tr data-empty-row><td colspan="8" class="muted">No diagnostic events match this view.</td></tr>';
+            }
+          } catch (err) {
+            if (msg) msg.textContent = '';
+            window.alert(err.message || 'Could not update the status.');
+          }
+        });
+      });
+    })();
+    </script>`;
   render(req, res, 'Diagnostics', '/diagnostics', body);
 }));
 
 router.post('/diagnostics/:id/status', au.requireAuth('diagnostics.manage'), wrap(async (req, res) => {
-  if (!csrfOk(req, res, '/diagnostics')) return;
+  const wantsJson = req.body.ajax === '1' || String(req.get('accept') || '').includes('application/json');
+  if (!au.verifyFormToken(req, req.auth, req.body._csrf)) {
+    if (wantsJson) return res.status(400).json({ ok: false, error: 'The form expired. Reload the page and try again.' });
+    return res.redirect('/diagnostics?error=' + encodeURIComponent('The form expired. Reload the page and try again.'));
+  }
+  const view = diagnosticView(req.body.view);
   const status = ['new', 'investigating', 'resolved', 'false_positive'].includes(req.body.status) ? req.body.status : null;
-  if (!status) return res.redirect('/diagnostics?error=' + encodeURIComponent('Invalid status.'));
-  await db.query('UPDATE diagnostic_events SET status = ? WHERE id = ?', [status, req.params.id]);
-  await au.writeAudit(req.auth.user, 'diagnostic_event.status_changed', 'diagnostic_event', req.params.id, { status }, req.ip);
-  res.redirect('/diagnostics?message=' + encodeURIComponent('Status updated.'));
+  if (!status) {
+    if (wantsJson) return res.status(400).json({ ok: false, error: 'Invalid status.' });
+    return res.redirect('/diagnostics?error=' + encodeURIComponent('Invalid status.'));
+  }
+  const ev = await db.one('SELECT id, title FROM diagnostic_events WHERE id = ?', [req.params.id]);
+  if (!ev) {
+    if (wantsJson) return res.status(404).json({ ok: false, error: 'Diagnostic event not found.' });
+    return res.redirect('/diagnostics?error=' + encodeURIComponent('Diagnostic event not found.'));
+  }
+  const nowIso = sec.now();
+  const resolved = status === 'resolved' || status === 'false_positive';
+  const actor = req.auth.user.email || req.auth.user.username || req.auth.user.name || req.auth.user.id || 'admin';
+  await db.query(
+    'UPDATE diagnostic_events SET status = ?, resolved_at = ?, resolved_by = ? WHERE id = ?',
+    [status, resolved ? nowIso : null, resolved ? actor : null, ev.id]
+  );
+  await au.writeAudit(req.auth.user, 'diagnostic_event.status_changed', 'diagnostic_event', ev.id, { status, resolved_at: resolved ? nowIso : null, resolved_by: resolved ? actor : null }, req.ip);
+  if (wantsJson) {
+    return res.json({ ok: true, status, resolved_at: resolved ? nowIso : null, resolved_by: resolved ? actor : null, counts: await diagnosticCounts() });
+  }
+  res.redirect(`/diagnostics?view=${view}&message=` + encodeURIComponent(resolved ? 'Issue marked resolved. It is now in Resolved Issues.' : 'Status updated.'));
 }));
 
 // ---------- Crashes ----------
-function crashFilter(query) {
+function crashView(value) {
+  return ['active', 'resolved', 'all'].includes(value) ? value : 'active';
+}
+
+async function crashCounts() {
+  const active = await db.one("SELECT COUNT(DISTINCT fingerprint) AS n FROM crash_reports WHERE status NOT IN ('resolved','false_positive')");
+  const resolved = await db.one("SELECT COUNT(DISTINCT fingerprint) AS n FROM crash_reports WHERE status IN ('resolved','false_positive')");
+  const all = await db.one('SELECT COUNT(DISTINCT fingerprint) AS n FROM crash_reports');
+  return { active: Number(active.n || 0), resolved: Number(resolved.n || 0), all: Number(all.n || 0) };
+}
+
+function crashFilter(query, view) {
   const where = [];
   const params = [];
   for (const key of ['product', 'os', 'status']) {
     if (query[key] && typeof query[key] === 'string') { where.push(`c.${key} = ?`); params.push(query[key]); }
+  }
+  if (!(query.status && typeof query.status === 'string')) {
+    if (view === 'active') where.push("c.status NOT IN ('resolved','false_positive')");
+    else if (view === 'resolved') where.push("c.status IN ('resolved','false_positive')");
   }
   if (query.version && typeof query.version === 'string') { where.push('c.app_version = ?'); params.push(query.version); }
   if (query.hotel_id && typeof query.hotel_id === 'string') { where.push('c.hotel_id = ?'); params.push(query.hotel_id); }
@@ -369,10 +537,12 @@ function crashFilter(query) {
 }
 
 router.get('/crashes', au.requireAuth('crashes.view'), wrap(async (req, res) => {
-  const { clause, params } = crashFilter(req.query);
+  const view = crashView(req.query.view);
+  const { clause, params } = crashFilter(req.query, view);
   const rows = await db.query(
     `SELECT c.* FROM crash_reports c ${clause} ORDER BY c.last_seen_at DESC LIMIT 3000`, params
   );
+  const counts = await crashCounts();
   const map = new Map();
   for (const r of rows) {
     let g = map.get(r.fingerprint);
@@ -380,7 +550,8 @@ router.get('/crashes', au.requireAuth('crashes.view'), wrap(async (req, res) => 
       g = {
         fingerprint: r.fingerprint, error_title: r.error_title, error_code: r.error_code, module: r.module,
         product: r.product, occurrences: 0, hotels: new Set(), installations: new Set(),
-        first_seen: r.first_seen_at, last_seen: r.last_seen_at, versions: new Set()
+        first_seen: r.first_seen_at, last_seen: r.last_seen_at, versions: new Set(),
+        status: r.status || 'new', resolved_at: r.resolved_at || null, resolved_by: r.resolved_by || ''
       };
       map.set(r.fingerprint, g);
     }
@@ -390,6 +561,10 @@ router.get('/crashes', au.requireAuth('crashes.view'), wrap(async (req, res) => 
     if (r.app_version) g.versions.add(r.app_version);
     if (r.first_seen_at < g.first_seen) g.first_seen = r.first_seen_at;
     if (r.last_seen_at > g.last_seen) g.last_seen = r.last_seen_at;
+    if (r.status === 'resolved' || r.status === 'false_positive') {
+      g.status = r.status;
+      if (r.resolved_at) { g.resolved_at = r.resolved_at; g.resolved_by = r.resolved_by || ''; }
+    }
   }
   const groups = [...map.values()]
     .map(g => ({ ...g, hotels: g.hotels.size, installations: g.installations.size, versions: [...g.versions].join(', ') }))
@@ -397,21 +572,28 @@ router.get('/crashes', au.requireAuth('crashes.view'), wrap(async (req, res) => 
     .slice(0, 200);
   const body = `
     <h1>Crash Reports</h1>
-    <p class="muted small">Repeated crashes from the same error fingerprint are grouped. Counts show installations, not just reports.</p>
+    <p class="muted small">Repeated crashes from the same error fingerprint are grouped. Counts show installations, not just reports. Resolved crash groups stay in history and reopen if the crash occurs again.</p>
+    <div class="filters" role="tablist" aria-label="Crash views">
+      <a class="btn ${view === 'active' ? '' : 'secondary'}" href="/crashes?view=active">Active (<span data-count="active">${e(counts.active)}</span>)</a>
+      <a class="btn ${view === 'resolved' ? '' : 'secondary'}" href="/crashes?view=resolved">Resolved (<span data-count="resolved">${e(counts.resolved)}</span>)</a>
+      <a class="btn ${view === 'all' ? '' : 'secondary'}" href="/crashes?view=all">All (<span data-count="all">${e(counts.all)}</span>)</a>
+    </div>
     <form method="get" action="/crashes" class="filters">
+      <input type="hidden" name="view" value="${e(view)}">
       <div><label>Product</label><select name="product"><option value="">All</option><option value="pms" ${req.query.product === 'pms' ? 'selected' : ''}>PMS</option><option value="booking" ${req.query.product === 'booking' ? 'selected' : ''}>Booking</option></select></div>
       <div><label>Operating system</label><input name="os" value="${e(req.query.os || '')}" placeholder="win32, linux..."></div>
       <div><label>Version</label><input name="version" value="${e(req.query.version || '')}"></div>
       <div><label>Status</label><select name="status"><option value="">All</option>${['new', 'investigating', 'resolved', 'false_positive'].map(s => `<option ${req.query.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
-      <button type="submit">Filter</button> <a class="btn secondary" href="/crashes">Reset</a>
+      <button type="submit">Filter</button> <a class="btn secondary" href="/crashes?view=${e(view)}">Reset</a>
     </form>
-    <table><tr><th>Error</th><th>Product</th><th>Versions</th><th>Module</th><th>Occurrences</th><th>Hotels</th><th>Installations</th><th>First seen</th><th>Last seen</th></tr>
+    <table><tr><th>Error</th><th>Product</th><th>Versions</th><th>Module</th><th>Occurrences</th><th>Hotels</th><th>Installations</th><th>Status</th><th>First seen</th><th>Last seen</th></tr>
     ${groups.map((g, idx) => `<tr>
       <td><a href="/crashes/${e(g.fingerprint)}">${e(g.error_title)}</a><div class="small muted">${e(g.error_code || '')}</div></td>
       <td>${e(String(g.product || '').toUpperCase())}</td><td class="small">${e(g.versions || 'unknown')}</td>
       <td class="small">${e(g.module || '')}</td><td>${e(g.occurrences)}</td><td>${e(g.hotels)}</td><td>${e(g.installations)}</td>
+      <td>${badge(g.status || 'new')}${g.resolved_at ? `<div class="small muted">Resolved: ${e(g.resolved_at)}${g.resolved_by ? ` by ${e(g.resolved_by)}` : ''}</div>` : ''}</td>
       <td class="small muted">${e(g.first_seen)}</td><td class="small muted">${e(g.last_seen)}</td>
-    </tr>`).join('') || '<tr><td colspan="9" class="muted">No crash reports match.</td></tr>'}
+    </tr>`).join('') || `<tr><td colspan="10" class="muted">No crash reports match the ${e(view)} view.</td></tr>`}
     </table>`;
   render(req, res, 'Crash Reports', '/crashes', body);
 }));
@@ -436,7 +618,7 @@ router.get('/crashes/:fingerprint', au.requireAuth('crashes.view'), wrap(async (
   const last = rows[0];
   const body = `
     <h1>${e(last.error_title)}</h1>
-    <p class="small muted">Fingerprint: <code>${e(fp)}</code></p>
+    <p class="small muted">Fingerprint: <code>${e(fp)}</code> · Status: ${badge(last.status)}</p>
     <div class="cards">
       <div class="card"><div class="n">${totalOcc}</div><div class="l">Total occurrences</div></div>
       <div class="card"><div class="n">${hotels}</div><div class="l">Affected hotels</div></div>
@@ -447,6 +629,7 @@ router.get('/crashes/:fingerprint', au.requireAuth('crashes.view'), wrap(async (
       <div><h2 style="margin-top:0">Technical details</h2>
         <div class="small">Error code: ${e(last.error_code || 'none')}</div>
         <div class="small">Module: ${e(modules.join(', ') || 'unknown')}</div>
+        ${whereLine(last.stack_trace)}
         <div class="small">Versions: ${e(versions.join(', ') || 'unknown')}</div>
         <div class="small">Operating systems: ${e(systems.join(', ') || 'unknown')}</div>
         <div class="small">Product: ${e(String(last.product).toUpperCase())}</div>
@@ -461,9 +644,38 @@ router.get('/crashes/:fingerprint', au.requireAuth('crashes.view'), wrap(async (
       </div>
     </div>
     ${manage ? `<div class="panel"><h2 style="margin-top:0">Update crash status</h2>
-      <form method="post" action="/crashes/status">${csrf(req.auth)}<input type="hidden" name="fingerprint" value="${e(fp)}">
+      <form method="post" action="/crashes/status" data-crash-status-form>${csrf(req.auth)}<input type="hidden" name="fingerprint" value="${e(fp)}">
         <select name="status" style="max-width:160px">${['new', 'investigating', 'resolved', 'false_positive'].map(s => `<option ${last.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select>
-        <button type="submit">Save status</button></form></div>` : ''}
+        <button type="submit">Save status</button> <span class="small muted" data-status-msg></span>
+        <div class="small muted" data-resolved-info>${last.resolved_at ? `Resolved: ${e(last.resolved_at)}${last.resolved_by ? ` by ${e(last.resolved_by)}` : ''}` : ''}</div></form></div>` : ''}
+    <script>
+    (function () {
+      document.querySelectorAll('form[data-crash-status-form]').forEach(function (form) {
+        form.addEventListener('submit', async function (event) {
+          event.preventDefault();
+          var body = new URLSearchParams(new FormData(form));
+          body.set('ajax', '1');
+          var msg = form.querySelector('[data-status-msg]');
+          if (msg) msg.textContent = 'Saving...';
+          try {
+            var res = await fetch(form.action, {
+              method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' }, body: body.toString(), credentials: 'same-origin'
+            });
+            var data = await res.json().catch(function () { return null; });
+            if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || 'Could not update the crash status.');
+            var select = form.querySelector('select[name="status"]');
+            if (select) select.value = data.status;
+            var info = document.querySelector('[data-resolved-info]');
+            if (info) info.textContent = data.resolved_at ? 'Resolved: ' + data.resolved_at + (data.resolved_by ? ' by ' + data.resolved_by : '') : '';
+            if (msg) msg.textContent = 'Saved.';
+          } catch (err) {
+            if (msg) msg.textContent = '';
+            window.alert(err.message || 'Could not update the crash status.');
+          }
+        });
+      });
+    })();
+    </script>
     <h2>Affected installations</h2>
     <table><tr><th>Hotel</th><th>Installation</th><th>Version</th><th>OS</th><th>Occurrences</th><th>First seen</th><th>Last seen</th></tr>
     ${rows.map(r => `<tr><td>${e(r.hotel_name || '')}</td><td class="small">${e(r.installation_id)}</td><td>${e(r.app_version || '')}</td>
@@ -474,11 +686,31 @@ router.get('/crashes/:fingerprint', au.requireAuth('crashes.view'), wrap(async (
 
 router.post('/crashes/status', au.requireAuth('crashes.manage'), wrap(async (req, res) => {
   const fp = String(req.body.fingerprint || '');
-  if (!csrfOk(req, res, `/crashes/${fp}`)) return;
+  const wantsJson = req.body.ajax === '1' || String(req.get('accept') || '').includes('application/json');
+  if (!/^[a-f0-9]{32,64}$/i.test(fp)) {
+    if (wantsJson) return res.status(400).json({ ok: false, error: 'Invalid crash fingerprint.' });
+    return res.redirect('/crashes?error=' + encodeURIComponent('Invalid crash status request.'));
+  }
+  if (!au.verifyFormToken(req, req.auth, req.body._csrf)) {
+    if (wantsJson) return res.status(400).json({ ok: false, error: 'The form expired. Reload the page and try again.' });
+    return res.redirect(`/crashes/${fp}?error=` + encodeURIComponent('The form expired. Reload the page and try again.'));
+  }
   const status = ['new', 'investigating', 'resolved', 'false_positive'].includes(req.body.status) ? req.body.status : null;
-  if (!status || !/^[a-f0-9]{32,64}$/i.test(fp)) return res.redirect('/crashes?error=' + encodeURIComponent('Invalid crash status request.'));
-  await db.query('UPDATE crash_reports SET status = ? WHERE fingerprint = ?', [status, fp]);
-  await au.writeAudit(req.auth.user, 'crash_group.status_changed', 'crash_fingerprint', fp, { status }, req.ip);
+  if (!status) {
+    if (wantsJson) return res.status(400).json({ ok: false, error: 'Invalid crash status.' });
+    return res.redirect('/crashes?error=' + encodeURIComponent('Invalid crash status request.'));
+  }
+  const nowIso = sec.now();
+  const resolved = status === 'resolved' || status === 'false_positive';
+  const actor = req.auth.user.email || req.auth.user.username || req.auth.user.name || req.auth.user.id || 'admin';
+  await db.query(
+    'UPDATE crash_reports SET status = ?, resolved_at = ?, resolved_by = ? WHERE fingerprint = ?',
+    [status, resolved ? nowIso : null, resolved ? actor : null, fp]
+  );
+  await au.writeAudit(req.auth.user, 'crash_group.status_changed', 'crash_fingerprint', fp, { status, resolved_at: resolved ? nowIso : null, resolved_by: resolved ? actor : null }, req.ip);
+  if (wantsJson) {
+    return res.json({ ok: true, status, resolved_at: resolved ? nowIso : null, resolved_by: resolved ? actor : null, counts: await crashCounts() });
+  }
   res.redirect(`/crashes/${fp}?message=${encodeURIComponent('Crash status updated.')}`);
 }));
 
