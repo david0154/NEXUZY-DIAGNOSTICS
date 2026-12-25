@@ -290,8 +290,23 @@ function renderEmail({ heading, intro, text, htmlBody, actionUrl, actionLabel })
 </body></html>`;
 }
 
+// Merge caller values over the sample values. When the hotel has no owner
+// name, greet with the hotel name instead of the sample owner.
+function mergeVars(vars) {
+  const data = vars || {};
+  const merged = { ...sampleVars(), ...data };
+  const owner = String(data.owner_name === undefined || data.owner_name === null ? '' : data.owner_name).trim();
+  if (!owner || owner === '-') {
+    const hotel = String(data.hotel_name === undefined || data.hotel_name === null ? '' : data.hotel_name).trim();
+    merged.owner_name = hotel || merged.hotel_name || 'Hotel Team';
+  } else {
+    merged.owner_name = owner;
+  }
+  return merged;
+}
+
 function renderTemplate(template, vars) {
-  const merged = { ...sampleVars(), ...(vars || {}) };
+  const merged = mergeVars(vars);
   const subject = fillVars(template.subject || '', merged);
   const text = fillVars(template.body || '', merged);
   const html = renderEmail({
@@ -317,4 +332,4 @@ function templateInfo() {
   return DEFAULTS.map(item => ({ name: item.name, description: item.description, subject: item.subject }));
 }
 
-module.exports = { BRAND, DEFAULTS, LOGO_PATH, escapeHtml, fillVars, sampleVars, bodyToHtml, renderEmail, renderTemplate, seedTemplates, templateInfo };
+module.exports = { BRAND, DEFAULTS, LOGO_PATH, escapeHtml, fillVars, sampleVars, mergeVars, bodyToHtml, renderEmail, renderTemplate, seedTemplates, templateInfo };

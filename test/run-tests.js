@@ -721,6 +721,49 @@ async function main() {
   }
   assert.ok(bookingWelcomeLog && bookingWelcomeLog.status === 'sent', 'booking welcome mail is sent automatically');
   assert.strictEqual(bookingWelcomeLog.to_email, 'booking-welcome@example.com');
+  // When the hotel has no owner name, the welcome mail greets with the hotel name.
+  const noOwnerBefore = smtpMessages.length;
+  const noOwnerEnroll = await fetch(serverBase + '/api/v1/installations/enroll', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      hotelCode: 'AUTO-WEL-3', hotelName: 'No Owner Hotel', hotelEmail: 'no-owner@example.com',
+      product: 'pms', name: 'No Owner PMS', appVersion: '1.4.2'
+    })
+  });
+  assert.strictEqual(noOwnerEnroll.status, 201, await noOwnerEnroll.clone().text());
+  let noOwnerLog = null;
+  for (let i = 0; i < 40 && !noOwnerLog; i += 1) {
+    await new Promise(r => setTimeout(r, 50));
+    noOwnerLog = await db.one("SELECT * FROM email_logs WHERE template = 'welcome_pms' AND to_email = 'no-owner@example.com' ORDER BY created_at DESC LIMIT 1");
+  }
+  assert.ok(noOwnerLog && noOwnerLog.status === 'sent', 'welcome mail is sent when owner name is missing');
+  const noOwnerRaw = smtpMessages.slice(noOwnerBefore).join('\n');
+  assert.ok(/Hello No Owner Hotel,/.test(noOwnerRaw) || /Hello No Owner Hotel,/.test(Buffer.from(noOwnerRaw, 'binary').toString('utf8')), 'welcome mail greets with the hotel name when owner name is missing');
+  assert.ok(!/Hello Raj,/.test(noOwnerRaw) && !/Hello Hotel Team,/.test(noOwnerRaw), 'welcome mail does not use a sample or placeholder owner');
+  // Manual send from Central uses the hotel name for {{owner_name}} too.
+  const noOwnerHotel = await db.one("SELECT * FROM hotels WHERE hotel_code = 'AUTO-WEL-3'");
+  assert.strictEqual(noOwnerHotel.owner_name, '-');
+  const noOwnerPage = await admin.get('/smtp');
+  const noOwnerSendBefore = smtpMessages.length;
+  const noOwnerSend = await admin.post('/smtp/send-template', {
+    _csrf: csrfFrom(noOwnerPage.text), template: 'hotel_notification', hotelId: noOwnerHotel.id,
+    to: 'no-owner@example.com', subject: 'Notice for hotel', message: 'Hello {{owner_name}},\nThis is a notice.', vars: ''
+  });
+  assert.ok(noOwnerSend.location.includes('message='), 'edited template mail is sent: ' + noOwnerSend.location);
+  const noOwnerSendRaw = smtpMessages.slice(noOwnerSendBefore).join('\n');
+  assert.ok(/Hello No Owner Hotel,/.test(noOwnerSendRaw), 'manual send uses the hotel name when owner name is missing');
+  assert.ok(!/Hello Raj,/.test(noOwnerSendRaw), 'manual send does not use the sample owner');
+  assert.ok(noOwnerPage.text.includes('"owner":"No Owner Hotel"'), 'hotel drop-down data uses the hotel name for owner_name');
+  // Welcome mail stays automatic only: it is not in the manual template list and cannot be sent by hand.
+  const manualSelect = noOwnerPage.text.match(/<select name="template" id="send-template"[\s\S]*?<\/select>/);
+  assert.ok(manualSelect && !manualSelect[0].includes('welcome_pms') && !manualSelect[0].includes('welcome_booking'), 'manual send list leaves out the automatic welcome templates');
+  const manualWelcomeBefore = smtpMessages.length;
+  const manualWelcome = await admin.post('/smtp/send-template', {
+    _csrf: csrfFrom(noOwnerPage.text), template: 'welcome_pms', hotelId: noOwnerHotel.id,
+    to: 'no-owner@example.com', subject: 'Welcome', message: 'Hello {{owner_name}},', vars: ''
+  });
+  assert.ok(manualWelcome.location.includes('error='), 'manual send of welcome mail is refused');
+  assert.strictEqual(smtpMessages.length, manualWelcomeBefore, 'no welcome mail is sent by hand');
   const seededNames = (await db.query('SELECT name FROM email_templates')).map(t => t.name);
   assert.ok(seededNames.includes('welcome_booking') && seededNames.includes('festival_wishes'), 'designed templates are seeded');
   pass('SMTP settings are encrypted, tested; designed templates, logo, icon and automatic welcome mail work');

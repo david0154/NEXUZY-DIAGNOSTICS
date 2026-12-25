@@ -16,7 +16,7 @@ function sendWelcomeMail(hotel, product, installationName, appVersion) {
   const vars = {
     hotel_name: hotel.name || 'Hotel',
     hotel_code: hotel.hotel_code || '',
-    owner_name: hotel.owner_name && hotel.owner_name !== '-' ? hotel.owner_name : 'Hotel Team',
+    owner_name: hotel.owner_name && hotel.owner_name !== '-' ? hotel.owner_name : (hotel.name || 'Hotel Team'),
     product: product === 'pms' ? 'Nexuzy PMS' : 'Nexuzy Booking',
     installation_name: installationName || (product === 'pms' ? 'PMS installation' : 'Booking website'),
     app_version: appVersion || '',

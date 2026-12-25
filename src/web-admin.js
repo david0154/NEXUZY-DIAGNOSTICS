@@ -307,6 +307,10 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
   const templates = await db.query('SELECT * FROM email_templates ORDER BY name');
   const templateInfo = {};
   for (const item of require('./services/mail-templates').templateInfo()) templateInfo[item.name] = item;
+  // Welcome mails send automatically on first registration. They are not in
+  // the manual send list.
+  const AUTO_TEMPLATES = new Set(['welcome_pms', 'welcome_booking']);
+  const manualTemplates = templates.filter(t => !AUTO_TEMPLATES.has(t.name));
   const hotels = await db.query('SELECT id, name, hotel_code, owner_name, owner_email FROM hotels ORDER BY name LIMIT 1000');
   const templateData = {};
   for (const t of templates) templateData[t.name] = { subject: t.subject || '', body: t.body || '' };
@@ -317,7 +321,7 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
     hotelData[h.id] = {
       name: h.name || '',
       code: h.hotel_code || '',
-      owner: h.owner_name && h.owner_name !== '-' ? h.owner_name : '',
+      owner: h.owner_name && h.owner_name !== '-' ? h.owner_name : (h.name || ''),
       email: /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(mail) ? mail : ''
     };
     if (hotelData[h.id].email) emailToHotel[hotelData[h.id].email.toLowerCase()] = `${h.name} (${h.hotel_code})`;
@@ -370,8 +374,9 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
           </select>
           <label>Template</label>
           <select name="template" id="send-template" required>
-            ${templates.map(t => `<option value="${e(t.name)}">${e(t.name)} — ${e(t.subject)}</option>`).join('')}
+            ${manualTemplates.map(t => `<option value="${e(t.name)}">${e(t.name)} — ${e(t.subject)}</option>`).join('')}
           </select>
+          <p class="small muted">Welcome mails (welcome_pms, welcome_booking) send automatically when a hotel registers its first installation.</p>
           <label>To</label><input type="email" name="to" id="send-to" required>
           <label>Subject (ready to send, edit if needed)</label>
           <input name="subject" id="send-subject" maxlength="200" placeholder="Choose a template">
@@ -381,7 +386,7 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
           <textarea name="vars" id="send-vars" placeholder="hotel_name=Hotel Raj&#10;owner_name=Raj&#10;festival=Diwali"></textarea>
           <button type="submit">Send this message</button>
         </form>
-        <p class="small muted">Choose a hotel and a template. The To address, subject and complete message fill in automatically and you can edit them. Any variable still left uses sample data. Every mail uses the Nexuzy logo, layout and company footer.</p>
+        <p class="small muted">Choose a hotel and a template. The To address, subject and complete message fill in automatically and you can edit them. When a hotel has no owner name, the hotel name is used for {{owner_name}}. Any variable still left uses sample data. Every mail uses the Nexuzy logo, layout and company footer.</p>
         <h2>Send manual email</h2>
         <form method="post" action="/smtp/send">${csrf(req.auth)}
           <label>To</label><input type="email" name="to" required>
@@ -504,10 +509,13 @@ router.post('/smtp/send-template', au.requireAuth('smtp.manage'), wrap(async (re
     if (picked) {
       if (!vars.hotel_name) vars.hotel_name = picked.name || '';
       if (!vars.hotel_code) vars.hotel_code = picked.hotel_code || '';
-      if (!vars.owner_name && picked.owner_name && picked.owner_name !== '-') vars.owner_name = picked.owner_name;
+      if (!vars.owner_name || vars.owner_name === '-') vars.owner_name = (picked.owner_name && picked.owner_name !== '-' ? picked.owner_name : '') || picked.name || '';
     }
     const to = req.body.to || (picked && picked.owner_email) || '';
     const name = String(req.body.template || '').trim();
+    if (name === 'welcome_pms' || name === 'welcome_booking') {
+      return res.redirect('/smtp?error=' + encodeURIComponent('Welcome mail sends automatically on first registration. Manual send is not allowed.'));
+    }
     const overrides = {
       subject: String(req.body.subject || '').trim().slice(0, 200),
       message: String(req.body.message || '').trim().slice(0, 8000)
