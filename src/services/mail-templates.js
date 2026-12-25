@@ -387,12 +387,14 @@ function renderTemplate(template, vars) {
   if (parsed.format === 'html') {
     const htmlSource = sanitizeEmailHtml(fillHtmlVars(parsed.body, merged));
     const isDocument = /<\s*!doctype|<\s*html\b/i.test(parsed.body);
-    const html = isDocument ? htmlSource : renderEmail({
-      heading: template.heading || subject,
-      htmlBody: htmlSource,
-      actionUrl: merged.action_url && merged.action_url !== sampleVars().action_url ? merged.action_url : '',
-      actionLabel: merged.action_label || 'Open Nexuzy'
-    });
+    const html = isDocument
+      ? `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(subject)}</title></head><body style="margin:0;padding:0;font-family:Arial,Helvetica,sans-serif">${htmlSource}</body></html>`
+      : renderEmail({
+        heading: template.heading || subject,
+        htmlBody: htmlSource,
+        actionUrl: merged.action_url && merged.action_url !== sampleVars().action_url ? merged.action_url : '',
+        actionLabel: merged.action_label || 'Open Nexuzy'
+      });
     return { subject, text: htmlToText(htmlSource), html, format: 'html' };
   }
   const text = fillVars(parsed.body, merged);
