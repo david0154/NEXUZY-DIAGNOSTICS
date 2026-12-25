@@ -18,6 +18,7 @@ const db = require(path.join(ROOT, 'src', 'db'));
 const sec = require(path.join(ROOT, 'src', 'security'));
 const san = require(path.join(ROOT, 'src', 'sanitize'));
 const scanners = require(path.join(ROOT, 'src', 'services', 'scanners'));
+const mailTemplates = require(path.join(ROOT, 'src', 'services', 'mail-templates'));
 const { createApp } = require(path.join(ROOT, 'src', 'app'));
 
 let passed = 0;
@@ -162,6 +163,15 @@ function startMockSmtp() {
 
 async function main() {
   await db.init();
+  const htmlTemplateCheck = mailTemplates.renderTemplate({
+    subject: 'Hello {{hotel_name}}',
+    body: mailTemplates.HTML_TEMPLATE_MARKER + '<!doctype html><html><body><h1 style="color:#0f4c81">Hello {{owner_name}}</h1><script>alert(1)</script><p>{{hotel_name}}</p></body></html>'
+  }, { owner_name: '<Raj>', hotel_name: 'Hotel Test' });
+  assert.strictEqual(htmlTemplateCheck.format, 'html');
+  assert.ok(htmlTemplateCheck.html.includes('&lt;Raj&gt;') && htmlTemplateCheck.html.includes('Hotel Test'));
+  assert.ok(!htmlTemplateCheck.html.includes('<script') && htmlTemplateCheck.text.includes('Hotel Test'));
+  assert.strictEqual(mailTemplates.parseTemplateBody('Hello {{owner_name}}').format, 'text');
+  pass('HTML templates render as HTML, personalize safely and remove active content');
   // Seed the default templates as src/server.js does.
   for (const [name, subject, body] of [
     ['critical_alert', 'Critical diagnostic alert', 'Open the central dashboard for sanitized details.'],
@@ -681,6 +691,26 @@ async function main() {
   assert.ok(/Custom subject for hotel/.test(customRaw), 'the edited subject is sent');
   const customLog = await db.one("SELECT * FROM email_logs WHERE template = 'hotel_notification' ORDER BY created_at DESC LIMIT 1");
   assert.ok(customLog && customLog.status === 'sent' && customLog.to_email === 'raj@example.com');
+  assert.ok(smtpHotelPage.text.includes('name="body_format"') && smtpHotelPage.text.includes('template-email-preview'), 'template editor offers HTML mode and isolated preview');
+  const htmlBody = '<!doctype html><html><body><table width="600"><tr><td style="background:#10143d;color:#fff;padding:24px"><h1>Happy New Year 2027!</h1><p>Dear {{owner_name}}, welcome to {{hotel_name}}.</p><script>alert(1)</script></td></tr></table></body></html>';
+  const htmlSave = await admin.post('/smtp/templates/save', {
+    _csrf: csrfFrom(smtpHotelPage.text), name: 'html_render_test', subject: 'Festive greetings {{hotel_name}}',
+    body_format: 'html', body: htmlBody
+  });
+  assert.ok(htmlSave.location.includes('message='), 'HTML template saves');
+  const savedHtmlTemplate = await db.one("SELECT body FROM email_templates WHERE name = 'html_render_test'");
+  assert.ok(savedHtmlTemplate.body.startsWith(mailTemplates.HTML_TEMPLATE_MARKER), 'HTML format is preserved in existing template storage');
+  const htmlSendBefore = smtpMessages.length;
+  const htmlSend = await admin.post('/smtp/send-template', {
+    _csrf: csrfFrom(smtpHotelPage.text), template: 'html_render_test', to: 'raj@example.com',
+    subject: 'Happy New Year 2027', messageFormat: 'html',
+    message: htmlBody, vars: 'owner_name=Raj\nhotel_name=Hotel Raj'
+  });
+  assert.ok(htmlSend.location.includes('message='), 'HTML template sends');
+  const htmlRaw = smtpMessages.slice(htmlSendBefore).join('\n');
+  assert.ok(/Content-Type: text\/html/i.test(htmlRaw), 'SMTP message contains an HTML MIME part');
+  assert.ok(htmlRaw.includes('Happy New Year 2027') && htmlRaw.includes('Hotel Raj'), 'HTML markup and variables reach SMTP');
+  assert.ok(!htmlRaw.includes('<script>alert(1)</script>'), 'unsafe script content is removed before sending');
   const logFiltered = await admin.get(`/smtp?log_hotel=${hotel.id}&log_template=hotel_notification`);
   assert.strictEqual(logFiltered.status, 200);
   assert.ok(logFiltered.text.includes('Custom subject for hotel'), 'delivery log filters by hotel and template');
