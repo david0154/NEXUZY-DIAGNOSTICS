@@ -305,17 +305,104 @@ function mergeVars(vars) {
   return merged;
 }
 
+const HTML_TEMPLATE_MARKER = '<!--NEXUZY_TEMPLATE_HTML-->';
+
+function parseTemplateBody(body) {
+  const value = String(body || '');
+  if (value.startsWith(HTML_TEMPLATE_MARKER)) return { format: 'html', body: value.slice(HTML_TEMPLATE_MARKER.length).replace(/^\r?\n/, '') };
+  // Backward-compatible detection for HTML that was pasted before the format selector existed.
+  if (/^\s*(?:<!doctype\s+html|<html\b|<(?:table|div|section|main|h[1-6]|p|style)\b)/i.test(value)) return { format: 'html', body: value };
+  return { format: 'text', body: value };
+}
+
+function fillHtmlVars(html, vars) {
+  return String(html || '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (match, key) => {
+    if (!vars || vars[key] === undefined || vars[key] === null) return match;
+    return escapeHtml(vars[key]);
+  });
+}
+
+// Conservative allow-list sanitizer for administrator-authored email HTML.
+// Scripts, active content, event handlers, remote CSS imports and unsafe URLs are removed.
+function sanitizeEmailHtml(input) {
+  let html = String(input || '').slice(0, 8000);
+  html = html.replace(/<!--[\s\S]*?-->/g, (comment) => comment === HTML_TEMPLATE_MARKER ? '' : '');
+  html = html.replace(/<(script|iframe|object|embed|form|svg|math|video|audio|canvas|template|noscript|noembed|noframes)[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+  html = html.replace(/<(?:script|iframe|object|embed|form|svg|math|video|audio|canvas|template|noscript|noembed|noframes)\b[^>]*\/?>/gi, '');
+  html = html.replace(/<!doctype[^>]*>/gi, '').replace(/<\/?(?:html|head|body|meta|title|link)\b[^>]*>/gi, '');
+  const allowedTags = new Set(['a','abbr','b','blockquote','br','caption','center','code','div','em','font','h1','h2','h3','h4','hr','i','img','li','ol','p','pre','small','span','strong','sub','sup','table','tbody','td','th','thead','tr','u','ul']);
+  const allowedAttrs = new Set(['align','alt','bgcolor','border','cellpadding','cellspacing','colspan','height','href','src','style','target','title','valign','width','colspan','rowspan']);
+  html = html.replace(/<\/?([a-z][a-z0-9-]*)\b([^>]*)>/gi, (tag, rawName, rawAttrs) => {
+    const name = rawName.toLowerCase();
+    if (!allowedTags.has(name)) return '';
+    const closing = /^<\//.test(tag);
+    if (closing) return ['br','hr','img'].includes(name) ? '' : `</${name}>`;
+    const attrs = [];
+    String(rawAttrs || '').replace(/([a-zA-Z_:][a-zA-Z0-9_:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\x60]+))/g, (whole, rawKey, dq, sq, bare) => {
+      const key = rawKey.toLowerCase();
+      let value = dq !== undefined ? dq : (sq !== undefined ? sq : (bare || ''));
+      if (!allowedAttrs.has(key) || /^on/i.test(key) || key === 'srcdoc') return '';
+      if (key === 'href' || key === 'src') {
+        const trimmed = value.trim();
+        if (!/^(https?:|mailto:|cid:)/i.test(trimmed) && !/^#[a-z0-9_-]+$/i.test(trimmed)) return '';
+      }
+      if (key === 'target' && value !== '_blank') return '';
+      if (key === 'style') {
+        const safe = [];
+        for (const declaration of value.split(';')) {
+          const idx = declaration.indexOf(':');
+          if (idx < 1) continue;
+          const prop = declaration.slice(0, idx).trim().toLowerCase();
+          const val = declaration.slice(idx + 1).trim();
+          if (!/^(color|background-color|background|font-family|font-size|font-weight|font-style|line-height|text-align|text-decoration|letter-spacing|margin|margin-top|margin-right|margin-bottom|margin-left|padding|padding-top|padding-right|padding-bottom|padding-left|border|border-color|border-width|border-style|border-radius|width|max-width|min-width|height|vertical-align|display)$/.test(prop)) continue;
+          if (/(?:url\s*\(|expression\s*\(|@import|javascript:|vbscript:|behavior\s*:|\\)/i.test(val)) continue;
+          safe.push(`${prop}:${val.replace(/[<>]/g, '')}`);
+        }
+        value = safe.join(';');
+        if (!value) return '';
+      }
+      attrs.push(`${key}="${escapeHtml(value)}"`);
+      return '';
+    });
+    return `<${name}${attrs.length ? ' ' + attrs.join(' ') : ''}${['br','hr','img'].includes(name) ? ' />' : '>'}`;
+  });
+  return html;
+}
+
+function htmlToText(html) {
+  return String(html || '')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<\s*br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|tr|h[1-6]|li|table)>/gi, '\n')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#39;/gi, "'")
+    .replace(/[ \t]+/g, ' ').replace(/\n\s+/g, '\n').trim();
+}
+
 function renderTemplate(template, vars) {
   const merged = mergeVars(vars);
   const subject = fillVars(template.subject || '', merged);
-  const text = fillVars(template.body || '', merged);
+  const parsed = parseTemplateBody(template.body || '');
+  if (parsed.format === 'html') {
+    const htmlSource = sanitizeEmailHtml(fillHtmlVars(parsed.body, merged));
+    const isDocument = /<\s*!doctype|<\s*html\b/i.test(parsed.body);
+    const html = isDocument ? htmlSource : renderEmail({
+      heading: template.heading || subject,
+      htmlBody: htmlSource,
+      actionUrl: merged.action_url && merged.action_url !== sampleVars().action_url ? merged.action_url : '',
+      actionLabel: merged.action_label || 'Open Nexuzy'
+    });
+    return { subject, text: htmlToText(htmlSource), html, format: 'html' };
+  }
+  const text = fillVars(parsed.body, merged);
   const html = renderEmail({
     heading: template.heading || subject,
     text,
     actionUrl: merged.action_url && merged.action_url !== sampleVars().action_url ? merged.action_url : '',
     actionLabel: merged.action_label || 'Open Nexuzy'
   });
-  return { subject, text, html };
+  return { subject, text, html, format: 'text' };
 }
 
 async function seedTemplates() {
@@ -332,4 +419,4 @@ function templateInfo() {
   return DEFAULTS.map(item => ({ name: item.name, description: item.description, subject: item.subject }));
 }
 
-module.exports = { BRAND, DEFAULTS, LOGO_PATH, escapeHtml, fillVars, sampleVars, mergeVars, bodyToHtml, renderEmail, renderTemplate, seedTemplates, templateInfo };
+module.exports = { BRAND, DEFAULTS, LOGO_PATH, HTML_TEMPLATE_MARKER, escapeHtml, fillVars, fillHtmlVars, sampleVars, mergeVars, parseTemplateBody, sanitizeEmailHtml, htmlToText, bodyToHtml, renderEmail, renderTemplate, seedTemplates, templateInfo };
