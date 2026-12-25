@@ -554,6 +554,7 @@ async function main() {
   assert.strictEqual(depRes.status, 200);
   const healthPage = await admin.get('/system-health');
   assert.ok(healthPage.text.includes('System Health'));
+  assert.ok(healthPage.text.includes('name="hotel_id"') && healthPage.text.includes('Hotel Raj &amp; Sonia'), 'System Health has a hotel drop-down with hotel names');
   const secPage = await admin.get('/security');
   assert.ok(secPage.text.includes('EICAR-Test-File'));
   const intelPage = await admin.get('/security-intelligence');
@@ -662,6 +663,28 @@ async function main() {
   assert.ok(tplRaw.includes('nexuzy-logo') && tplRaw.includes('info@nexuzy.in'), 'template mail carries the logo and company footer');
   const tplLog = await db.one("SELECT * FROM email_logs WHERE template = 'festival_wishes' ORDER BY created_at DESC LIMIT 1");
   assert.ok(tplLog && tplLog.status === 'sent');
+  // Hotel drop-down, complete ready-to-send message and delivery log filters.
+  const smtpHotelPage = await admin.get('/smtp');
+  assert.ok(smtpHotelPage.text.includes('name="hotelId"') && smtpHotelPage.text.includes('Hotel Raj &amp; Sonia'), 'send form shows hotel names in a drop-down');
+  assert.ok(smtpHotelPage.text.includes('name="message"') && smtpHotelPage.text.includes('Complete ready-to-send messages'), 'complete ready-to-send message is shown and editable');
+  assert.ok(smtpHotelPage.text.includes('name="log_hotel"') && smtpHotelPage.text.includes('name="log_template"'), 'delivery log has hotel and template drop-down filters');
+  const customBefore = smtpMessages.length;
+  const customSend = await admin.post('/smtp/send-template', {
+    _csrf: csrfFrom(smtpHotelPage.text), template: 'hotel_notification', hotelId: hotel.id,
+    to: 'raj@example.com', subject: 'Custom subject for hotel',
+    message: 'Hello Raj,\nEdited complete message body for the hotel.', vars: ''
+  });
+  assert.ok(customSend.location.includes('message='), 'edited template mail is sent: ' + customSend.location);
+  assert.ok(smtpMessages.length > customBefore, 'mock SMTP received the edited message');
+  const customRaw = smtpMessages.slice(customBefore).join('\n');
+  assert.ok(/Edited complete message body for the hotel/.test(customRaw), 'the edited complete message is sent');
+  assert.ok(/Custom subject for hotel/.test(customRaw), 'the edited subject is sent');
+  const customLog = await db.one("SELECT * FROM email_logs WHERE template = 'hotel_notification' ORDER BY created_at DESC LIMIT 1");
+  assert.ok(customLog && customLog.status === 'sent' && customLog.to_email === 'raj@example.com');
+  const logFiltered = await admin.get(`/smtp?log_hotel=${hotel.id}&log_template=hotel_notification`);
+  assert.strictEqual(logFiltered.status, 200);
+  assert.ok(logFiltered.text.includes('Custom subject for hotel'), 'delivery log filters by hotel and template');
+  assert.ok(!logFiltered.text.includes('Diagnostics test'), 'delivery log filter removes other rows');
   const logoRes = await fetch(serverBase + '/logo.png');
   assert.strictEqual(logoRes.status, 200);
   const iconRes = await fetch(serverBase + '/icon.ico');
@@ -682,6 +705,22 @@ async function main() {
   }
   assert.ok(welcomeLog && welcomeLog.status === 'sent', 'welcome mail is sent automatically');
   assert.strictEqual(welcomeLog.to_email, 'welcome@example.com');
+  // First Booking registration for a new hotel sends the Booking welcome mail.
+  const welcomeBookingEnroll = await fetch(serverBase + '/api/v1/installations/enroll', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      hotelCode: 'AUTO-WEL-2', hotelName: 'Booking Welcome Hotel', hotelEmail: 'booking-welcome@example.com', ownerName: 'Raj',
+      product: 'booking', name: 'Booking Website', domain: 'welcome.example', appVersion: '1.4.1'
+    })
+  });
+  assert.strictEqual(welcomeBookingEnroll.status, 201, await welcomeBookingEnroll.clone().text());
+  let bookingWelcomeLog = null;
+  for (let i = 0; i < 40 && !bookingWelcomeLog; i += 1) {
+    await new Promise(r => setTimeout(r, 50));
+    bookingWelcomeLog = await db.one("SELECT * FROM email_logs WHERE template = 'welcome_booking' ORDER BY created_at DESC LIMIT 1");
+  }
+  assert.ok(bookingWelcomeLog && bookingWelcomeLog.status === 'sent', 'booking welcome mail is sent automatically');
+  assert.strictEqual(bookingWelcomeLog.to_email, 'booking-welcome@example.com');
   const seededNames = (await db.query('SELECT name FROM email_templates')).map(t => t.name);
   assert.ok(seededNames.includes('welcome_booking') && seededNames.includes('festival_wishes'), 'designed templates are seeded');
   pass('SMTP settings are encrypted, tested; designed templates, logo, icon and automatic welcome mail work');

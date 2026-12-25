@@ -543,6 +543,7 @@ router.get('/crashes', au.requireAuth('crashes.view'), wrap(async (req, res) => 
     `SELECT c.* FROM crash_reports c ${clause} ORDER BY c.last_seen_at DESC LIMIT 3000`, params
   );
   const counts = await crashCounts();
+  const hotels = await db.query('SELECT id, name, hotel_code FROM hotels ORDER BY name LIMIT 1000');
   const map = new Map();
   for (const r of rows) {
     let g = map.get(r.fingerprint);
@@ -580,6 +581,7 @@ router.get('/crashes', au.requireAuth('crashes.view'), wrap(async (req, res) => 
     </div>
     <form method="get" action="/crashes" class="filters">
       <input type="hidden" name="view" value="${e(view)}">
+      <div><label>Hotel</label><select name="hotel_id"><option value="">All hotels</option>${hotels.map(h => `<option value="${e(h.id)}" ${req.query.hotel_id === h.id ? 'selected' : ''}>${e(h.name)} (${e(h.hotel_code)})</option>`).join('')}</select></div>
       <div><label>Product</label><select name="product"><option value="">All</option><option value="pms" ${req.query.product === 'pms' ? 'selected' : ''}>PMS</option><option value="booking" ${req.query.product === 'booking' ? 'selected' : ''}>Booking</option></select></div>
       <div><label>Operating system</label><input name="os" value="${e(req.query.os || '')}" placeholder="win32, linux..."></div>
       <div><label>Version</label><input name="version" value="${e(req.query.version || '')}"></div>
@@ -716,9 +718,11 @@ router.post('/crashes/status', au.requireAuth('crashes.manage'), wrap(async (req
 
 // ---------- System health ----------
 router.get('/system-health', au.requireAuth('health.view'), wrap(async (req, res) => {
-  const installations = await db.query(
-    'SELECT i.*, h.name AS hotel_name, h.hotel_code FROM installations i LEFT JOIN hotels h ON h.id = i.hotel_id ORDER BY i.created_at DESC LIMIT 300'
-  );
+  const hotelId = typeof req.query.hotel_id === 'string' ? req.query.hotel_id : '';
+  const hotels = await db.query('SELECT id, name, hotel_code FROM hotels ORDER BY name LIMIT 1000');
+  const installations = hotelId
+    ? await db.query('SELECT i.*, h.name AS hotel_name, h.hotel_code FROM installations i LEFT JOIN hotels h ON h.id = i.hotel_id WHERE i.hotel_id = ? ORDER BY i.created_at DESC LIMIT 300', [hotelId])
+    : await db.query('SELECT i.*, h.name AS hotel_name, h.hotel_code FROM installations i LEFT JOIN hotels h ON h.id = i.hotel_id ORDER BY i.created_at DESC LIMIT 300');
   const rows = [];
   for (const inst of installations) {
     const snap = await db.one('SELECT * FROM health_snapshots WHERE installation_id = ? ORDER BY captured_at DESC LIMIT 1', [inst.id]);
@@ -730,6 +734,10 @@ router.get('/system-health', au.requireAuth('health.view'), wrap(async (req, res
   const body = `
     <h1>System Health</h1>
     <p class="muted small">Latest health snapshot for each installation. An installation is online when it sent a heartbeat in the last 15 minutes. Bands: CPU warning at 70% and critical at 90%; memory warning at 80% and critical at 92%; disk warning at 85% used and critical at 93% used.</p>
+    <form method="get" action="/system-health" class="filters">
+      <div><label>Hotel</label><select name="hotel_id"><option value="">All hotels</option>${hotels.map(h => `<option value="${e(h.id)}" ${hotelId === h.id ? 'selected' : ''}>${e(h.name)} (${e(h.hotel_code)})</option>`).join('')}</select></div>
+      <button type="submit">Filter</button> <a class="btn secondary" href="/system-health">Reset</a>
+    </form>
     <table><tr><th>Hotel / Installation</th><th>Product</th><th>Connection</th><th>Runtime</th><th>Database</th><th>CPU</th><th>Memory</th><th>Disk</th><th>Captured</th></tr>
     ${rows.map(({ inst, snap }) => {
       const d = parseDetails(snap);

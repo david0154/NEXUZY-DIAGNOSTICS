@@ -28,6 +28,7 @@ router.get('/security', au.requireAuth('security.view'), wrap(async (req, res) =
   const sevCounts = await db.query("SELECT severity, COUNT(*) AS n FROM security_findings WHERE status NOT IN ('resolved','false_positive','accepted_risk') GROUP BY severity");
   const sevMap = Object.fromEntries(sevCounts.map(r => [r.severity, Number(r.n || 0)]));
   const events = await db.query('SELECT se.*, h.name AS hotel_name FROM security_events se LEFT JOIN hotels h ON h.id = se.hotel_id ORDER BY se.created_at DESC LIMIT 100');
+  const hotels = await db.query('SELECT id, name, hotel_code FROM hotels ORDER BY name LIMIT 1000');
   const manage = au.can(req.auth.user.role, 'security.manage');
   const q = req.query;
   const body = `
@@ -39,6 +40,7 @@ router.get('/security', au.requireAuth('security.view'), wrap(async (req, res) =
       <div class="card"><div class="n">${sevMap.low || 0}</div><div class="l">Low findings</div></div>
     </div>
     <form method="get" action="/security" class="filters">
+      <div><label>Hotel</label><select name="hotel_id"><option value="">All hotels</option>${hotels.map(h => `<option value="${e(h.id)}" ${q.hotel_id === h.id ? 'selected' : ''}>${e(h.name)} (${e(h.hotel_code)})</option>`).join('')}</select></div>
       <div><label>Type</label><select name="finding_type"><option value="">All</option>${['malware', 'vulnerability', 'dependency', 'website', 'secret', 'config'].map(t => `<option ${q.finding_type === t ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
       <div><label>Severity</label><select name="severity"><option value="">All</option>${['critical', 'high', 'medium', 'low', 'info'].map(s => `<option ${q.severity === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
       <div><label>Status</label><select name="status"><option value="">All</option>${FINDING_STATUSES.map(s => `<option ${q.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
@@ -110,6 +112,7 @@ router.get('/security-intelligence', au.requireAuth('security.view'), wrap(async
   const runs = await db.query('SELECT * FROM scanner_runs ORDER BY started_at DESC LIMIT 20');
   const events = await db.query('SELECT se.*, h.name AS hotel_name FROM security_events se LEFT JOIN hotels h ON h.id = se.hotel_id ORDER BY se.created_at DESC LIMIT 50');
   const engines = scanners.engineStatus();
+  const hotels = await db.query('SELECT id, name, hotel_code FROM hotels ORDER BY name LIMIT 1000');
   const manage = au.can(req.auth.user.role, 'security.manage');
   const canScan = au.can(req.auth.user.role, 'settings.manage');
   const s = stats;
@@ -169,6 +172,7 @@ router.get('/security-intelligence', au.requireAuth('security.view'), wrap(async
     </div>
     <form method="get" action="/security-intelligence" class="filters">
       <input type="hidden" name="tab" value="${e(tab)}">
+      <div><label>Hotel</label><select name="hotel_id"><option value="">All hotels</option>${hotels.map(h => `<option value="${e(h.id)}" ${req.query.hotel_id === h.id ? 'selected' : ''}>${e(h.name)} (${e(h.hotel_code)})</option>`).join('')}</select></div>
       <div><label>Severity</label><select name="severity"><option value="">All</option>${['critical', 'high', 'medium', 'low', 'info'].map(x => `<option ${req.query.severity === x ? 'selected' : ''}>${x}</option>`).join('')}</select></div>
       <div><label>Engine</label><input name="engine" value="${e(req.query.engine || '')}" placeholder="clamav, yara, trivy..."></div>
       <div><label>Product</label><select name="product"><option value="">All</option><option value="pms" ${req.query.product === 'pms' ? 'selected' : ''}>PMS</option><option value="booking" ${req.query.product === 'booking' ? 'selected' : ''}>Booking</option></select></div>
@@ -303,7 +307,38 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
   const templates = await db.query('SELECT * FROM email_templates ORDER BY name');
   const templateInfo = {};
   for (const item of require('./services/mail-templates').templateInfo()) templateInfo[item.name] = item;
-  const logs = await db.query('SELECT * FROM email_logs ORDER BY created_at DESC LIMIT 50');
+  const hotels = await db.query('SELECT id, name, hotel_code, owner_name, owner_email FROM hotels ORDER BY name LIMIT 1000');
+  const templateData = {};
+  for (const t of templates) templateData[t.name] = { subject: t.subject || '', body: t.body || '' };
+  const hotelData = {};
+  const emailToHotel = {};
+  for (const h of hotels) {
+    const mail = h.owner_email && h.owner_email !== 'unknown@invalid' ? String(h.owner_email).trim() : '';
+    hotelData[h.id] = {
+      name: h.name || '',
+      code: h.hotel_code || '',
+      owner: h.owner_name && h.owner_name !== '-' ? h.owner_name : '',
+      email: /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(mail) ? mail : ''
+    };
+    if (hotelData[h.id].email) emailToHotel[hotelData[h.id].email.toLowerCase()] = `${h.name} (${h.hotel_code})`;
+  }
+  // Safe JSON for the inline script: no tag can close the script element.
+  const jsonSafe = (value) => JSON.stringify(value).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026');
+  // Delivery log filters: select a hotel, a template or a status.
+  const logHotelId = typeof req.query.log_hotel === 'string' ? req.query.log_hotel : '';
+  const logTemplate = typeof req.query.log_template === 'string' ? req.query.log_template : '';
+  const logStatus = typeof req.query.log_status === 'string' ? req.query.log_status : '';
+  const logWhere = [];
+  const logParams = [];
+  if (logHotelId) {
+    const mail = (hotelData[logHotelId] || {}).email || '';
+    if (mail) { logWhere.push('to_email = ?'); logParams.push(mail); }
+    else logWhere.push('1 = 0');
+  }
+  if (logTemplate) { logWhere.push('template = ?'); logParams.push(logTemplate); }
+  if (logStatus === 'sent' || logStatus === 'failed') { logWhere.push('status = ?'); logParams.push(logStatus); }
+  const logClause = logWhere.length ? `WHERE ${logWhere.join(' AND ')}` : '';
+  const logs = await db.query(`SELECT * FROM email_logs ${logClause} ORDER BY created_at DESC LIMIT 100`, logParams);
   const body = `
     <h1>SMTP Manager</h1>
     <div class="panel"><h2 style="margin-top:0">SMTP settings</h2>
@@ -324,17 +359,29 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
     </div>
     <div class="two">
       <div class="panel"><h2 style="margin-top:0">Send a designed email</h2>
-        <form method="post" action="/smtp/send-template">${csrf(req.auth)}
+        <form method="post" action="/smtp/send-template" id="template-send-form">${csrf(req.auth)}
+          <label>Hotel (drop and select)</label>
+          <select name="hotelId" id="send-hotel">
+            <option value="">— Choose a hotel —</option>
+            ${hotels.map(h => {
+              const mail = hotelData[h.id] ? hotelData[h.id].email : '';
+              return `<option value="${e(h.id)}">${e(h.name)} (${e(h.hotel_code)})${mail ? ` — ${e(mail)}` : ' — no email on file'}</option>`;
+            }).join('')}
+          </select>
           <label>Template</label>
-          <select name="template" required>
+          <select name="template" id="send-template" required>
             ${templates.map(t => `<option value="${e(t.name)}">${e(t.name)} — ${e(t.subject)}</option>`).join('')}
           </select>
-          <label>To</label><input type="email" name="to" required>
-          <label>Variables (one key=value per line, optional)</label>
-          <textarea name="vars" placeholder="hotel_name=Hotel Raj&#10;owner_name=Raj&#10;festival=Diwali"></textarea>
-          <button type="submit">Send template</button>
+          <label>To</label><input type="email" name="to" id="send-to" required>
+          <label>Subject (ready to send, edit if needed)</label>
+          <input name="subject" id="send-subject" maxlength="200" placeholder="Choose a template">
+          <label>Complete message (ready to send, edit if needed)</label>
+          <textarea name="message" id="send-message" rows="16" placeholder="Choose a template to load the complete message."></textarea>
+          <label>Extra variables (one key=value per line, optional)</label>
+          <textarea name="vars" id="send-vars" placeholder="hotel_name=Hotel Raj&#10;owner_name=Raj&#10;festival=Diwali"></textarea>
+          <button type="submit">Send this message</button>
         </form>
-        <p class="small muted">Missing variables use sample data. Every template uses the Nexuzy logo, layout and company footer.</p>
+        <p class="small muted">Choose a hotel and a template. The To address, subject and complete message fill in automatically and you can edit them. Any variable still left uses sample data. Every mail uses the Nexuzy logo, layout and company footer.</p>
         <h2>Send manual email</h2>
         <form method="post" action="/smtp/send">${csrf(req.auth)}
           <label>To</label><input type="email" name="to" required>
@@ -347,6 +394,9 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
         <table><tr><th>Name</th><th>Subject</th><th>Use</th></tr>
         ${templates.map(t => `<tr><td>${e(t.name)}</td><td>${e(t.subject)}</td><td class="small muted">${e((templateInfo[t.name] || {}).description || '')}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">No templates yet.</td></tr>'}
         </table>
+        <h2>Complete ready-to-send messages</h2>
+        ${templates.map(t => `<details style="margin-bottom:8px"><summary>${e(t.name)} — ${e(t.subject)}</summary><pre>${e(t.body)}</pre></details>`).join('') || '<p class="small muted">No templates yet.</p>'}
+        <h2>Save or change a template</h2>
         <form method="post" action="/smtp/templates/save">${csrf(req.auth)}
           <label>Template name</label><input name="name" required pattern="[a-z0-9_]{2,40}" placeholder="security_advisory">
           <label>Subject</label><input name="subject" required maxlength="200">
@@ -355,10 +405,51 @@ router.get('/smtp', au.requireAuth('smtp.manage'), wrap(async (req, res) => {
         </form>
       </div>
     </div>
+    <script>
+    (function () {
+      var TEMPLATES = ${jsonSafe(templateData)};
+      var HOTELS = ${jsonSafe(hotelData)};
+      var hotelSel = document.getElementById('send-hotel');
+      var tplSel = document.getElementById('send-template');
+      var toInput = document.getElementById('send-to');
+      var subjectInput = document.getElementById('send-subject');
+      var messageInput = document.getElementById('send-message');
+      if (!hotelSel || !tplSel || !toInput || !subjectInput || !messageInput) return;
+      function fill(text, vars) {
+        return String(text || '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, function (match, key) {
+          return vars[key] !== undefined && vars[key] !== null && vars[key] !== '' ? String(vars[key]) : match;
+        });
+      }
+      function hotelVars() {
+        var h = HOTELS[hotelSel.value];
+        return h ? { hotel_name: h.name, hotel_code: h.code, owner_name: h.owner } : {};
+      }
+      function loadTemplate() {
+        var t = TEMPLATES[tplSel.value];
+        if (!t) return;
+        var vars = hotelVars();
+        subjectInput.value = fill(t.subject, vars);
+        messageInput.value = fill(t.body, vars);
+      }
+      hotelSel.addEventListener('change', function () {
+        var h = HOTELS[hotelSel.value];
+        if (h && h.email) toInput.value = h.email;
+        if (tplSel.value) loadTemplate();
+      });
+      tplSel.addEventListener('change', loadTemplate);
+      if (tplSel.value) loadTemplate();
+    })();
+    </script>
     <h2>Delivery log</h2>
+    <form method="get" action="/smtp" class="filters">
+      <div><label>Hotel</label><select name="log_hotel"><option value="">All hotels</option>${hotels.map(h => `<option value="${e(h.id)}" ${logHotelId === h.id ? 'selected' : ''}>${e(h.name)} (${e(h.hotel_code)})</option>`).join('')}</select></div>
+      <div><label>Template</label><select name="log_template"><option value="">All templates</option>${templates.map(t => `<option value="${e(t.name)}" ${logTemplate === t.name ? 'selected' : ''}>${e(t.name)}</option>`).join('')}</select></div>
+      <div><label>Status</label><select name="log_status"><option value="">All</option>${['sent', 'failed'].map(s => `<option ${logStatus === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
+      <button type="submit">Filter log</button> <a class="btn secondary" href="/smtp">Reset</a>
+    </form>
     <table><tr><th>Time</th><th>To</th><th>Template</th><th>Subject</th><th>Status</th><th>Error</th></tr>
-    ${logs.map(l => `<tr><td class="small muted">${e(l.created_at)}</td><td>${e(l.to_email || '')}</td><td>${e(l.template || '')}</td>
-      <td>${e(l.subject || '')}</td><td>${badge(l.status)}</td><td class="small">${e(l.error || '')}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No email attempts yet.</td></tr>'}
+    ${logs.map(l => `<tr><td class="small muted">${e(l.created_at)}</td><td>${e(l.to_email || '')}${emailToHotel[String(l.to_email || '').toLowerCase()] ? `<div class="small muted">${e(emailToHotel[String(l.to_email || '').toLowerCase()])}</div>` : ''}</td><td>${e(l.template || '')}</td>
+      <td>${e(l.subject || '')}</td><td>${badge(l.status)}</td><td class="small">${e(l.error || '')}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No email attempts match.</td></tr>'}
     </table>`;
   render(req, res, 'SMTP Manager', '/smtp', body);
 }));
@@ -406,9 +497,23 @@ router.post('/smtp/send-template', au.requireAuth('smtp.manage'), wrap(async (re
       const key = line.slice(0, idx).trim();
       if (/^[a-zA-Z0-9_]+$/.test(key)) vars[key] = line.slice(idx + 1).trim();
     }
+    // A hotel picked in the list fills its variables even if the text box is empty.
+    const picked = req.body.hotelId
+      ? await db.one('SELECT name, hotel_code, owner_name, owner_email FROM hotels WHERE id = ?', [String(req.body.hotelId)])
+      : null;
+    if (picked) {
+      if (!vars.hotel_name) vars.hotel_name = picked.name || '';
+      if (!vars.hotel_code) vars.hotel_code = picked.hotel_code || '';
+      if (!vars.owner_name && picked.owner_name && picked.owner_name !== '-') vars.owner_name = picked.owner_name;
+    }
+    const to = req.body.to || (picked && picked.owner_email) || '';
     const name = String(req.body.template || '').trim();
-    await mailer.sendTemplate(name, req.body.to, vars);
-    await au.writeAudit(req.auth.user, 'smtp.template_email_sent', 'email_template', name, { to: String(req.body.to || '').slice(0, 190) }, req.ip);
+    const overrides = {
+      subject: String(req.body.subject || '').trim().slice(0, 200),
+      message: String(req.body.message || '').trim().slice(0, 8000)
+    };
+    await mailer.sendTemplate(name, to, vars, overrides);
+    await au.writeAudit(req.auth.user, 'smtp.template_email_sent', 'email_template', name, { to: String(to || '').slice(0, 190), edited: Boolean(overrides.message) }, req.ip);
     res.redirect('/smtp?message=' + encodeURIComponent('Template email sent.'));
   } catch (err) {
     res.redirect('/smtp?error=' + encodeURIComponent(`Email was not sent: ${err.message}`));

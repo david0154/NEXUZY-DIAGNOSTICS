@@ -80,7 +80,7 @@ async function sendMail({ to, subject, text, html, template }) {
   const settings = await getSettings();
   const transport = buildTransport(settings);
   const from = settings.senderName ? `"${settings.senderName.replace(/"/g, '')}" <${settings.senderEmail}>` : settings.senderEmail;
-  const safeSubject = String(subject || '').slice(0, 200);
+  const safeSubject = String(subject || '').replace(/[\r\n]+/g, ' ').slice(0, 200);
   const plain = String(text || '');
   // Every mail uses the designed Nexuzy layout. A template can pass ready HTML;
   // manual mail is wrapped in the same branded layout.
@@ -103,12 +103,24 @@ async function sendMail({ to, subject, text, html, template }) {
   }
 }
 
-async function sendTemplate(name, to, vars = {}) {
+async function sendTemplate(name, to, vars = {}, overrides = {}) {
   const template = await db.one('SELECT * FROM email_templates WHERE name = ?', [name]);
   if (!template) throw new Error(`Email template "${name}" was not found.`);
   const rendered = templates.renderTemplate(template, vars);
-  await sendMail({ to, subject: rendered.subject, text: rendered.text, html: rendered.html, template: template.name });
-  return rendered;
+  const subject = overrides.subject
+    ? String(overrides.subject).replace(/[\r\n]+/g, ' ').slice(0, 200)
+    : rendered.subject;
+  let text = rendered.text;
+  let html = rendered.html;
+  // An administrator can edit the complete message before sending. The edited
+  // text is still escaped and wrapped in the same branded Nexuzy layout.
+  if (overrides.message) {
+    const merged = { ...templates.sampleVars(), ...(vars || {}) };
+    text = templates.fillVars(String(overrides.message).slice(0, 8000), merged);
+    html = templates.renderEmail({ heading: subject, text });
+  }
+  await sendMail({ to, subject, text, html, template: template.name });
+  return { subject, text };
 }
 
 async function seedTemplates() {
